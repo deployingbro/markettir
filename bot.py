@@ -209,7 +209,7 @@ PE = {
     "📤": "5445355530111437729", "📄": "6224161941305169199",
     "📥": "5433811242135331842", "📛": "5370695190187105084",
     "🌿": "5397610882647741167", "🎨": "5431456208487716895",
-    "➖": "6120625823285251747",
+    "➖": "6120625823285251747", "🔙": "6123107313654960925",
 }
 
 def pe(emoji: str) -> str:
@@ -229,6 +229,7 @@ def default_data() -> dict:
         "support_tickets": [],
         "orders": [],
         "ref_map": {},
+        "pending_refs": {},   # YENİ: kanal kontrolü bekleyen davetler
         "promo_codes": {},
     }
 
@@ -351,6 +352,41 @@ def fmt_time(iso: str) -> str:
         return "-"
 
 # ============================================================
+# DAVET ÖDÜLÜ İŞLEME (kanal kontrolü sonrası)
+# ============================================================
+async def process_pending_ref(uid: int, user_name: str):
+    """Kullanıcı kanallara katıldıktan sonra bekleyen davet ödülünü verir."""
+    uid_s = str(uid)
+    inviter = DATA["pending_refs"].pop(uid_s, None)
+    if not inviter:
+        return False
+    # Zaten ref_map'te varsa ödülü tekrar verme
+    if uid_s in DATA["ref_map"]:
+        return False
+    inviter_s = str(inviter)
+    if inviter_s not in DATA["users"]:
+        return False
+    # Aynı kişi kendini davet etmiş olamaz
+    if inviter_s == uid_s:
+        return False
+
+    DATA["ref_map"][uid_s] = inviter
+    DATA["users"][inviter_s]["points"] += 1
+    DATA["users"][inviter_s]["refs"] += 1
+    save_data()
+
+    try:
+        await bot.send_message(
+            inviter,
+            f"{pe('🎉')} <b>Davetin onaylandı!</b>\n\n"
+            f"{pe('👤')} <b>{user_name}</b> senin linkinle geldi ve tüm zorunlu kanallara katıldı.\n"
+            f"{pe('💎')} Hesabına <b>+1 puan</b> eklendi. Teşekkürler! 🙌"
+        )
+    except Exception:
+        pass
+    return True
+
+# ============================================================
 # ANTI FLOOD
 # ============================================================
 FLOOD_WINDOW = 2.0
@@ -461,32 +497,29 @@ async def cmd_start(msg: Message, state: FSMContext):
     if len(args) > 1:
         try:
             inviter = int(args[1])
-            if inviter != uid and str(uid) not in DATA["ref_map"]:
-                inviter_s = str(inviter)
-                if inviter_s in DATA["users"]:
-                    DATA["ref_map"][str(uid)] = inviter
-                    DATA["users"][inviter_s]["points"] += 1
-                    DATA["users"][inviter_s]["refs"] += 1
+            uid_s = str(uid)
+            inviter_s = str(inviter)
+            # Kendini davet edemez
+            if inviter != uid and inviter_s in DATA["users"]:
+                # Zaten ödül verilmiş mi?
+                if uid_s not in DATA["ref_map"] and uid_s not in DATA["pending_refs"]:
+                    # Hemen verme → kanal kontrolü bekleyecek
+                    DATA["pending_refs"][uid_s] = inviter
                     save_data()
-                    try:
-                        await bot.send_message(
-                            inviter,
-                            f"{pe('🎉')} <b>Yeni bir davet geldi!</b>\n\n"
-                            f"{pe('👤')} <b>{msg.from_user.full_name}</b> senin linkinle aramıza katıldı.\n"
-                            f"{pe('💎')} Hesabına <b>+1 puan</b> eklendi. Teşekkürler! 🙌"
-                        )
-                    except Exception:
-                        pass
         except Exception:
             pass
 
     if not await check_channels(uid):
         await msg.answer(
             f"{pe('🛑')} <b>Bir saniye kanka — önce şuralara bir uğraman lazım!</b>\n\n"
-            f"{pe('👇')} <i>Aşağıdaki kanallara/gruplara katıldıktan sonra 'Katıldım, Devam Et' butonuna bas.</i>",
+            f"{pe('👇')} <i>Aşağıdaki kanallara/gruplara katıldıktan sonra 'Katıldım, Devam Et' butonuna bas.</i>\n\n"
+            f"{pe('💡')} <i>Not: Davet eden kişi, sen kanallara katıldıktan sonra puan kazanır.</i>",
             reply_markup=await channels_kb()
         )
         return
+
+    # Kanallara zaten katılmış → bekleyen davet varsa işle
+    await process_pending_ref(uid, msg.from_user.full_name)
 
     await send_main_menu(msg)
 
@@ -495,6 +528,8 @@ async def cb_check_join(call: CallbackQuery):
     if not await check_channels(call.from_user.id):
         await call.answer("❌ Hâlâ katılmadığın kanallar var! Lütfen hepsine katıl.", show_alert=True)
         return
+    # Kanal kontrolü geçti → bekleyen daveti işle
+    await process_pending_ref(call.from_user.id, call.from_user.full_name)
     await call.answer("✅ Teşekkürler!")
     await send_main_menu(call, edit=True)
 
@@ -507,6 +542,7 @@ async def cb_main(call: CallbackQuery):
             reply_markup=await channels_kb()
         )
         return
+    await process_pending_ref(call.from_user.id, call.from_user.full_name)
     await send_main_menu(call, edit=True)
 
 # ============================================================
@@ -532,7 +568,7 @@ async def cb_profile(call: CallbackQuery):
         f"{pe('🛡')} <b>Durum:</b> {status}"
     )
     b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text(text, reply_markup=b.as_markup())
 
 # ============================================================
@@ -550,7 +586,8 @@ async def cb_reflink(call: CallbackQuery):
         f"{pe('🔗')} <code>{link}</code>\n\n"
         f"{pe('💎')} <b>Şu ana kadar kazandığın puan:</b> <code>{u.get('points', 0)}</code>\n"
         f"{pe('👥')} <b>Davet ettiğin kişi:</b> <code>{u.get('refs', 0)}</code>\n\n"
-        f"{pe('💡')} <i>Her davet = 1 puan. Ne kadar çok davet, o kadar çok hediye!</i>"
+        f"{pe('💡')} <i>Her davet = 1 puan. Ne kadar çok davet, o kadar çok hediye!</i>\n"
+        f"{pe('📌')} <i>Not: Puan, davet ettiğin kişi tüm zorunlu kanallara katıldıktan sonra eklenir.</i>"
     )
     b = InlineKeyboardBuilder()
     b.row(InlineKeyboardButton(
@@ -558,7 +595,7 @@ async def cb_reflink(call: CallbackQuery):
         url=f"https://t.me/share/url?url={link}&text=Markete%20kat%C4%B1l%2C%20puan%20kazan!",
         icon_custom_emoji_id=PE.get("📤")
     ))
-    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text(text, reply_markup=b.as_markup())
 
 # ============================================================
@@ -572,7 +609,7 @@ async def cb_market(call: CallbackQuery):
             f"{pe('📦')} <b>Şu an raflar boş görünüyor.</b>\n\n"
             f"{pe('⏳')} <i>Yakında yeni ürünler eklenecek — takipte kal!</i>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None)
+                InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙"))
             ]])
         )
         return
@@ -586,7 +623,7 @@ async def cb_market(call: CallbackQuery):
             callback_data=f"buy_{p['id']}",
             icon_custom_emoji_id=PE.get(stock_icon)
         ))
-    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text(
         f"{pe('🛒')} <b>Market</b>\n"
         f"<i>Puanlarını değere dönüştür.</i>\n\n"
@@ -597,7 +634,11 @@ async def cb_market(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("buy_"))
 async def cb_buy(call: CallbackQuery):
-    pid = int(call.data.split("_")[1])
+    try:
+        pid = int(call.data.split("_")[1])
+    except (ValueError, IndexError):
+        await call.answer("Ürün bilgisi okunamadı, tekrar dene 😕", show_alert=True)
+        return
     product = next((p for p in DATA["products"] if p["id"] == pid), None)
     if not product:
         await call.answer("Bu ürünü bulamadım, sanırım kaldırılmış 😕", show_alert=True)
@@ -641,7 +682,7 @@ async def cb_buy(call: CallbackQuery):
         f"{pe('🆔')} <b>Sipariş No:</b> <code>#{order['id']}</code>\n\n"
         f"{pe('📢')} <i>Admin en kısa sürede seninle iletişime geçecek. Sabırlı ol 🙏</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Ana Menü", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None)
+            InlineKeyboardButton(text="Ana Menü", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙"))
         ]])
     )
 
@@ -677,7 +718,7 @@ async def cb_my_orders(call: CallbackQuery):
             f"{pe('📦')} <b>Henüz sipariş vermemişsin.</b>\n\n"
             f"{pe('💡')} <i>Markete bir göz at, belki bir şeyler beğenirsin 👀</i>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None)
+                InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙"))
             ]])
         )
         return
@@ -692,7 +733,7 @@ async def cb_my_orders(call: CallbackQuery):
             f"   {pe('🔘')} <i>{status_text.get(st, 'Beklemede')}</i>"
         )
     b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text("\n".join(lines), reply_markup=b.as_markup())
 
 # ============================================================
@@ -706,7 +747,7 @@ async def cb_leaderboard(call: CallbackQuery):
         await call.message.edit_text(
             f"{pe('📊')} <b>Henüz kimse yok.</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None)
+                InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙"))
             ]])
         )
         return
@@ -720,7 +761,7 @@ async def cb_leaderboard(call: CallbackQuery):
             f"{prefix} <b>{name}</b> — {pe('💎')} <code>{u['points']}</code> • {pe('👥')} {u['refs']}"
         )
     b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text("\n".join(lines), reply_markup=b.as_markup())
 
 # ============================================================
@@ -731,7 +772,11 @@ async def cb_order_ok(call: CallbackQuery):
     if not is_owner(call.from_user.id):
         await call.answer("Yetkin yok", show_alert=True)
         return
-    oid = int(call.data.split("_")[2])
+    try:
+        oid = int(call.data.split("_")[2])
+    except (ValueError, IndexError):
+        await call.answer("Geçersiz sipariş", show_alert=True)
+        return
     order = next((o for o in DATA["orders"] if o.get("id") == oid), None)
     if not order:
         await call.answer("Sipariş bulunamadı", show_alert=True)
@@ -759,7 +804,11 @@ async def cb_order_no(call: CallbackQuery):
     if not is_owner(call.from_user.id):
         await call.answer("Yetkin yok", show_alert=True)
         return
-    oid = int(call.data.split("_")[2])
+    try:
+        oid = int(call.data.split("_")[2])
+    except (ValueError, IndexError):
+        await call.answer("Geçersiz sipariş", show_alert=True)
+        return
     order = next((o for o in DATA["orders"] if o.get("id") == oid), None)
     if not order:
         await call.answer("Sipariş bulunamadı", show_alert=True)
@@ -810,8 +859,11 @@ async def cb_promo_code(call: CallbackQuery, state: FSMContext):
 @router.message(UserStates.promo_code)
 async def msg_promo_code(msg: Message, state: FSMContext):
     await state.clear()
-    code = msg.text.strip().upper()
     uid = str(msg.from_user.id)
+    # Kullanıcı yoksa oluştur (güvenlik)
+    if uid not in DATA["users"]:
+        ensure_user(msg)
+    code = (msg.text or "").strip().upper()
 
     if code not in DATA["promo_codes"]:
         await msg.answer(
@@ -876,6 +928,8 @@ async def cb_support(call: CallbackQuery, state: FSMContext):
 @router.message(UserStates.support)
 async def msg_support(msg: Message, state: FSMContext):
     await state.clear()
+    if str(msg.from_user.id) not in DATA["users"]:
+        ensure_user(msg)
     text = msg.text or msg.caption or "(boş)"
     ticket = {
         "user_id": msg.from_user.id,
@@ -942,7 +996,7 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="Kanalları Gör", callback_data="adm_view_channels", icon_custom_emoji_id=PE.get("📋")),
     )
     b.row(InlineKeyboardButton(text="İstatistikler", callback_data="adm_stats", icon_custom_emoji_id=PE.get("📊")))
-    b.row(InlineKeyboardButton(text="Ana Menü", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Ana Menü", callback_data="main_menu", icon_custom_emoji_id=PE.get("🔙")))
     return b.as_markup()
 
 @router.callback_query(F.data == "admin_panel")
@@ -983,12 +1037,14 @@ async def adm_stats(call: CallbackQuery):
     total_promos = len(DATA["promo_codes"])
     used_promos = sum(1 for p in DATA["promo_codes"].values() if p.get("used"))
     total_support = len(DATA["support_tickets"])
+    pending_refs = len(DATA["pending_refs"])
 
     text = (
         f"{pe('📊')} <b>İstatistikler</b>\n\n"
         f"{pe('👥')} <b>Kullanıcılar:</b> <code>{total_users}</code> (Banlı: {banned_users})\n"
         f"{pe('💎')} <b>Toplam Puan:</b> <code>{total_points}</code>\n"
-        f"{pe('📦')} <b>Ürünler:</b> <code>{total_products}</code>\n\n"
+        f"{pe('📦')} <b>Ürünler:</b> <code>{total_products}</code>\n"
+        f"{pe('⏳')} <b>Bekleyen Davet:</b> <code>{pending_refs}</code>\n\n"
         f"{pe('🛒')} <b>Siparişler:</b> <code>{total_orders}</code>\n"
         f"   ⏳ Beklemede: <code>{pending_orders}</code>\n"
         f"   ✅ Onaylandı: <code>{approved_orders}</code>\n"
@@ -997,7 +1053,7 @@ async def adm_stats(call: CallbackQuery):
         f"{pe('💬')} <b>Destek Mesajları:</b> <code>{total_support}</code>"
     )
     b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text(text, reply_markup=b.as_markup())
 
 # ============================================================
@@ -1076,7 +1132,7 @@ async def adm_list_promos(call: CallbackQuery):
             callback_data=f"delpromo_{code}",
             icon_custom_emoji_id=PE.get("🗑")
         ))
-    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙")))
     text = "\n".join(lines)
     if len(text) > 4000:
         text = text[:4000] + "\n..."
@@ -1161,7 +1217,7 @@ async def adm_remove_product(call: CallbackQuery):
             callback_data=f"delprod_{p['id']}",
             icon_custom_emoji_id=PE.get("🗑")
         ))
-    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text(
         f"{pe('🗑')} <b>Ürün Çıkar</b>\n\n"
         f"{pe('👇')} <i>Silmek istediğin ürünü seç:</i>",
@@ -1172,7 +1228,11 @@ async def adm_remove_product(call: CallbackQuery):
 async def cb_del_product(call: CallbackQuery):
     if not is_owner(call.from_user.id):
         return
-    pid = int(call.data.split("_")[1])
+    try:
+        pid = int(call.data.split("_")[1])
+    except (ValueError, IndexError):
+        await call.answer("Geçersiz ürün", show_alert=True)
+        return
     DATA["products"] = [p for p in DATA["products"] if p["id"] != pid]
     save_data()
     await call.answer("✅ Ürün silindi!", show_alert=True)
@@ -1208,7 +1268,7 @@ async def adm_users(call: CallbackQuery):
         lines.append(f"\n{pe('💡')} <i>İlk 20 kullanıcı gösteriliyor. Toplam {len(users)} kullanıcı var.</i>")
 
     b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙")))
 
     text = "\n".join(lines)
     if len(text) > 4000:
@@ -1412,14 +1472,18 @@ async def adm_view_channels(call: CallbackQuery):
             callback_data=f"delch_{i}",
             icon_custom_emoji_id=PE.get("🗑")
         ))
-    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙") if PE.get("🔙") else None))
+    b.row(InlineKeyboardButton(text="Geri", callback_data="admin_panel", icon_custom_emoji_id=PE.get("🔙")))
     await call.message.edit_text("\n".join(lines), reply_markup=b.as_markup())
 
 @router.callback_query(F.data.startswith("delch_"))
 async def cb_del_channel(call: CallbackQuery):
     if not is_owner(call.from_user.id):
         return
-    idx = int(call.data.split("_")[1])
+    try:
+        idx = int(call.data.split("_")[1])
+    except (ValueError, IndexError):
+        await call.answer("Geçersiz", show_alert=True)
+        return
     if 0 <= idx < len(DATA["channels"]):
         removed = DATA["channels"].pop(idx)
         save_data()
@@ -1578,7 +1642,7 @@ async def adm_create_promo(call: CallbackQuery, state: FSMContext):
 async def msg_promo_name(msg: Message, state: FSMContext):
     if not is_owner(msg.from_user.id):
         return
-    code = msg.text.strip().upper()
+    code = (msg.text or "").strip().upper()
     if not code or len(code) < 3:
         await msg.answer(
             f"{pe('❌')} Kod en az 3 karakter olmalı!",
@@ -1612,7 +1676,7 @@ async def msg_promo_amount(msg: Message, state: FSMContext):
     if not is_owner(msg.from_user.id):
         return
     try:
-        amount = int(msg.text.strip())
+        amount = int((msg.text or "").strip())
         if amount <= 0:
             raise ValueError
     except Exception:
