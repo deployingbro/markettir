@@ -229,7 +229,7 @@ def default_data() -> dict:
         "support_tickets": [],
         "orders": [],
         "ref_map": {},
-        "pending_refs": {},   # YENİ: kanal kontrolü bekleyen davetler
+        "pending_refs": {},
         "promo_codes": {},
     }
 
@@ -360,13 +360,11 @@ async def process_pending_ref(uid: int, user_name: str):
     inviter = DATA["pending_refs"].pop(uid_s, None)
     if not inviter:
         return False
-    # Zaten ref_map'te varsa ödülü tekrar verme
     if uid_s in DATA["ref_map"]:
         return False
     inviter_s = str(inviter)
     if inviter_s not in DATA["users"]:
         return False
-    # Aynı kişi kendini davet etmiş olamaz
     if inviter_s == uid_s:
         return False
 
@@ -499,50 +497,50 @@ async def cmd_start(msg: Message, state: FSMContext):
             inviter = int(args[1])
             uid_s = str(uid)
             inviter_s = str(inviter)
-            # Kendini davet edemez
             if inviter != uid and inviter_s in DATA["users"]:
-                # Zaten ödül verilmiş mi?
                 if uid_s not in DATA["ref_map"] and uid_s not in DATA["pending_refs"]:
-                    # Hemen verme → kanal kontrolü bekleyecek
                     DATA["pending_refs"][uid_s] = inviter
                     save_data()
         except Exception:
             pass
 
-    if not await check_channels(uid):
-        await msg.answer(
-            f"{pe('🛑')} <b>Bir saniye kanka — önce şuralara bir uğraman lazım!</b>\n\n"
-            f"{pe('👇')} <i>Aşağıdaki kanallara/gruplara katıldıktan sonra 'Katıldım, Devam Et' butonuna bas.</i>\n\n"
-            f"{pe('💡')} <i>Not: Davet eden kişi, sen kanallara katıldıktan sonra puan kazanır.</i>",
-            reply_markup=await channels_kb()
-        )
-        return
+    # Admin zorunlu kanal kontrolünden muaftır
+    if not is_owner(uid):
+        if not await check_channels(uid):
+            await msg.answer(
+                f"{pe('🛑')} <b>Bir saniye kanka — önce şuralara bir uğraman lazım!</b>\n\n"
+                f"{pe('👇')} <i>Aşağıdaki kanallara/gruplara katıldıktan sonra 'Katıldım, Devam Et' butonuna bas.</i>\n\n"
+                f"{pe('💡')} <i>Not: Davet eden kişi, sen kanallara katıldıktan sonra puan kazanır.</i>",
+                reply_markup=await channels_kb()
+            )
+            return
 
-    # Kanallara zaten katılmış → bekleyen davet varsa işle
-    await process_pending_ref(uid, msg.from_user.full_name)
+        # Kanallara zaten katılmış → bekleyen davet varsa işle
+        await process_pending_ref(uid, msg.from_user.full_name)
 
     await send_main_menu(msg)
 
 @router.callback_query(F.data == "check_join")
 async def cb_check_join(call: CallbackQuery):
-    if not await check_channels(call.from_user.id):
-        await call.answer("❌ Hâlâ katılmadığın kanallar var! Lütfen hepsine katıl.", show_alert=True)
-        return
-    # Kanal kontrolü geçti → bekleyen daveti işle
-    await process_pending_ref(call.from_user.id, call.from_user.full_name)
+    if not is_owner(call.from_user.id):
+        if not await check_channels(call.from_user.id):
+            await call.answer("❌ Hâlâ katılmadığın kanallar var! Lütfen hepsine katıl.", show_alert=True)
+            return
+        await process_pending_ref(call.from_user.id, call.from_user.full_name)
     await call.answer("✅ Teşekkürler!")
     await send_main_menu(call, edit=True)
 
 @router.callback_query(F.data == "main_menu")
 async def cb_main(call: CallbackQuery):
     await call.answer()
-    if not await check_channels(call.from_user.id):
-        await call.message.edit_text(
-            f"{pe('🛑')} <b>Önce aşağıdaki kanallara/gruplara katılman gerekiyor!</b>",
-            reply_markup=await channels_kb()
-        )
-        return
-    await process_pending_ref(call.from_user.id, call.from_user.full_name)
+    if not is_owner(call.from_user.id):
+        if not await check_channels(call.from_user.id):
+            await call.message.edit_text(
+                f"{pe('🛑')} <b>Önce aşağıdaki kanallara/gruplara katılman gerekiyor!</b>",
+                reply_markup=await channels_kb()
+            )
+            return
+        await process_pending_ref(call.from_user.id, call.from_user.full_name)
     await send_main_menu(call, edit=True)
 
 # ============================================================
@@ -860,7 +858,6 @@ async def cb_promo_code(call: CallbackQuery, state: FSMContext):
 async def msg_promo_code(msg: Message, state: FSMContext):
     await state.clear()
     uid = str(msg.from_user.id)
-    # Kullanıcı yoksa oluştur (güvenlik)
     if uid not in DATA["users"]:
         ensure_user(msg)
     code = (msg.text or "").strip().upper()
