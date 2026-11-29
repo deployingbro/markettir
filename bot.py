@@ -22,7 +22,7 @@ from aiogram.exceptions import TelegramBadRequest
 # ============================================================
 # AYARLAR (Railway Environment Variables destekli)
 # ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9181087068:AAGOHTuDK-_feb5aJ-9AgqxlJW2Tjxsob_E")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9187528971:AAFdLe8MEesF6Vt9ihrgQO3d0YWSSqzRxxw")
 OWNER_ID = int(os.getenv("OWNER_ID", "8913966694"))
 DATA_FILE = os.getenv("DATA_FILE", "market_data.json")
 
