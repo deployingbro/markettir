@@ -1,20 +1,21 @@
 import asyncio
 import json
 import os
+import shutil
 import time
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode, ChatMemberStatus, ChatType
+from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BotCommand
+    BotCommand, BufferedInputFile
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -22,9 +23,12 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 # ============================================================
 # AYARLAR
 # ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9187528971:AAFdLe8MEesF6Vt9ihrgQO3d0YWSSqzRxxw")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8786842630:AAHxHB3UcwyhED9v8nCdtuXtyGORS7Nchkw")
 OWNER_ID = int(os.getenv("OWNER_ID", "8913966694"))
 DATA_FILE = os.getenv("DATA_FILE", "market_data.json")
+BACKUP_DIR = os.getenv("BACKUP_DIR", "backups")
+
+EXTRA_ADMINS = [int(x) for x in os.getenv("EXTRA_ADMINS", "").split(",") if x.strip().isdigit()]
 
 # ============================================================
 # PREMIUM EMOJİ HARİTASI
@@ -212,27 +216,22 @@ PE = {
     "➖": "6120625823285251747", "🔙": "6123107313654960925",
 }
 
-def pe(emoji: str) -> str:
-    eid = PE.get(emoji)
-    if eid:
-        return f'<tg-emoji emoji-id="{eid}">{emoji}</tg-emoji>'
-    return emoji
+def pe(e: str) -> str:
+    eid = PE.get(e)
+    return f'<tg-emoji emoji-id="{eid}">{e}</tg-emoji>' if eid else e
 
-# ============================================================
-# RENKLİ BUTON YARDIMCISI (Bot API 9.4+)
-# ============================================================
 def rbtn(text: str, data: str = None, style: str = None,
          url: str = None, icon: str = None) -> InlineKeyboardButton:
-    kwargs = {"text": text}
+    kw = {"text": text}
     if style:
-        kwargs["style"] = style
+        kw["style"] = style
     if icon and PE.get(icon):
-        kwargs["icon_custom_emoji_id"] = PE[icon]
+        kw["icon_custom_emoji_id"] = PE[icon]
     if url:
-        kwargs["url"] = url
+        kw["url"] = url
     else:
-        kwargs["callback_data"] = data
-    return InlineKeyboardButton(**kwargs)
+        kw["callback_data"] = data
+    return InlineKeyboardButton(**kw)
 
 # ============================================================
 # VERİ YÖNETİMİ
@@ -248,6 +247,10 @@ def default_data() -> dict:
         "pending_refs": {},
         "promo_codes": {},
         "maintenance": False,
+        "logs": [],
+        "auto_replies": {},  # {"kelime": "cevap"}
+        "coupons": {},       # {"KOD": {"percent": 10, "used": false}}
+        "categories": [],    # ["Steam", "Mobil"]
     }
 
 def load_data() -> dict:
@@ -276,6 +279,25 @@ def save_data():
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(DATA, f, ensure_ascii=False, indent=2)
 
+def backup_data() -> str:
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        fname = f"{BACKUP_DIR}/backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        shutil.copy(DATA_FILE, fname)
+        return fname
+    except Exception:
+        return ""
+
+def add_log(action: str, user_id: int = None, detail: str = ""):
+    DATA["logs"].append({
+        "date": datetime.now().isoformat(),
+        "action": action,
+        "user_id": user_id,
+        "detail": detail,
+    })
+    DATA["logs"] = DATA["logs"][-500:]  # son 500 log
+    save_data()
+
 DATA = load_data()
 
 # ============================================================
@@ -300,14 +322,30 @@ class AdminStates(StatesGroup):
     create_promo_amount = State()
     update_stock = State()
     broadcast = State()
+    broadcast_confirm = State()
+    add_category = State()
+    add_auto_reply_word = State()
+    add_auto_reply_answer = State()
+    create_coupon_code = State()
+    create_coupon_percent = State()
+    find_user = State()
+    gift_points_user = State()
+    gift_points_amount = State()
+    edit_product = State()
 
 class UserStates(StatesGroup):
     support = State()
     promo_code = State()
+    coupon_code = State()
+    search_product = State()
+    feedback = State()
 
 # ============================================================
 # YARDIMCILAR
 # ============================================================
+def is_admin(uid: int) -> bool:
+    return uid == OWNER_ID or uid in EXTRA_ADMINS
+
 def is_owner(uid: int) -> bool:
     return uid == OWNER_ID
 
@@ -317,34 +355,6 @@ def is_banned(uid: int) -> bool:
 
 def is_maintenance() -> bool:
     return bool(DATA.get("maintenance", False))
-
-def pick_greeting() -> str:
-    hour = datetime.now().hour
-    if 5 <= hour < 12:
-        return "Günaydın"
-    elif 12 <= hour < 18:
-        return "İyi günler"
-    elif 18 <= hour < 23:
-        return "İyi akşamlar"
-    return "İyi geceler"
-
-def pick_thanks() -> str:
-    msgs = [
-        "Harika seçim! 🎯",
-        "Zevkine güveniyorum! ✨",
-        "Bu ürün tam sana göre! 💫",
-        "Güzel tercih, pişman olmayacaksın 😎",
-    ]
-    return msgs[int(time.time()) % len(msgs)]
-
-def pick_welcome_extra() -> str:
-    msgs = [
-        "Bugün neler yapacaksın bakalım? 🚀",
-        "Hadi bir şeyler yapalım! 💪",
-        "Seni burada görmek güzel 😊",
-        "Hazırsan başlayalım! ✨",
-    ]
-    return msgs[int(time.time() * 7) % len(msgs)]
 
 def ensure_user(msg: Message):
     uid = str(msg.from_user.id)
@@ -358,6 +368,9 @@ def ensure_user(msg: Message):
             "joined": datetime.now().isoformat(),
             "banned": False,
             "anti_flood": True,
+            "favorites": [],
+            "history": [],
+            "badges": [],
         }
         save_data()
     else:
@@ -365,38 +378,76 @@ def ensure_user(msg: Message):
         DATA["users"][uid]["username"] = msg.from_user.username or ""
         save_data()
 
+def user_history(uid: str) -> list:
+    return DATA["users"].get(uid, {}).get("history", [])
+
+def add_history(uid: str, action: str, amount: int, detail: str = ""):
+    if uid not in DATA["users"]:
+        return
+    DATA["users"][uid].setdefault("history", []).append({
+        "date": datetime.now().isoformat(),
+        "action": action,
+        "amount": amount,
+        "detail": detail,
+    })
+    DATA["users"][uid]["history"] = DATA["users"][uid]["history"][-100:]
+    save_data()
+
 def fmt_time(iso: str) -> str:
     try:
-        dt = datetime.fromisoformat(iso)
-        return dt.strftime("%d.%m.%Y %H:%M")
+        return datetime.fromisoformat(iso).strftime("%d.%m.%Y %H:%M")
     except Exception:
         return "-"
 
+def fmt_short(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).strftime("%d.%m %H:%M")
+    except Exception:
+        return "-"
+
+def pick_greeting() -> str:
+    h = datetime.now().hour
+    if 5 <= h < 12: return "Günaydın"
+    if 12 <= h < 18: return "İyi günler"
+    if 18 <= h < 23: return "İyi akşamlar"
+    return "İyi geceler"
+
+def user_badges(u: dict) -> List[str]:
+    """Rozet hesaplama."""
+    badges = []
+    pts = u.get("points", 0)
+    refs = u.get("refs", 0)
+    if pts >= 1000: badges.append("💎 Elmas")
+    elif pts >= 500: badges.append("🥇 Altın")
+    elif pts >= 100: badges.append("🥈 Gümüş")
+    elif pts >= 10: badges.append("🥉 Bronz")
+    if refs >= 10: badges.append("👑 Davetçi")
+    if u.get("banned"): badges.append("🚫 Banlı")
+    if not badges: badges.append("⭐ Yeni")
+    return badges
+
 # ============================================================
-# DAVET ÖDÜLÜ
+# DAVET
 # ============================================================
-async def process_pending_ref(uid: int, user_name: str):
+async def process_pending_ref(uid: int, name: str):
     uid_s = str(uid)
     inviter = DATA["pending_refs"].pop(uid_s, None)
-    if not inviter:
-        return False
-    if uid_s in DATA["ref_map"]:
+    if not inviter or uid_s in DATA["ref_map"]:
         return False
     inviter_s = str(inviter)
-    if inviter_s not in DATA["users"]:
-        return False
-    if inviter_s == uid_s:
+    if inviter_s not in DATA["users"] or inviter_s == uid_s:
         return False
     DATA["ref_map"][uid_s] = inviter
     DATA["users"][inviter_s]["points"] += 1
     DATA["users"][inviter_s]["refs"] += 1
+    add_history(inviter_s, "referans", 1, f"{name} davet edildi")
     save_data()
     try:
         await bot.send_message(
             inviter,
             f"{pe('🎉')} <b>Davetin onaylandı!</b>\n\n"
-            f"{pe('👤')} <b>{user_name}</b> senin linkinle geldi ve tüm zorunlu kanallara katıldı.\n"
-            f"{pe('💎')} Hesabına <b>+1 puan</b> eklendi. Teşekkürler! 🙌"
+            f"{pe('👤')} <b>{name}</b> senin linkinle geldi.\n"
+            f"{pe('💎')} Hesabına <b>+1 puan</b> eklendi."
         )
     except Exception:
         pass
@@ -407,28 +458,24 @@ async def process_pending_ref(uid: int, user_name: str):
 # ============================================================
 FLOOD_WINDOW = 2.0
 FLOOD_MAX = 5
-_flood_cache: Dict[int, List[float]] = {}
+_flood: Dict[int, List[float]] = {}
 
 def check_flood(uid: int) -> bool:
     now = time.time()
-    arr = _flood_cache.setdefault(uid, [])
+    arr = _flood.setdefault(uid, [])
     arr[:] = [t for t in arr if now - t < FLOOD_WINDOW]
     arr.append(now)
     return len(arr) > FLOOD_MAX
 
 # ============================================================
-# ZORUNLU KANAL
+# KANAL KONTROL
 # ============================================================
 async def check_channels(uid: int) -> bool:
     if not DATA["channels"]:
         return True
     for ch in DATA["channels"]:
         try:
-            chat_id = ch["chat_id"]
-            try:
-                chat_id_int = int(chat_id)
-            except (ValueError, TypeError):
-                return False
+            chat_id_int = int(ch["chat_id"])
             member = await bot.get_chat_member(chat_id=chat_id_int, user_id=uid)
             if member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
                 return False
@@ -460,38 +507,39 @@ def main_menu_kb(uid: int) -> InlineKeyboardMarkup:
         rbtn("Siparişlerim", "my_orders", style="primary", icon="📦"),
         rbtn("Promo Kod", "promo_code", style="success", icon="🎟"),
     )
-    b.row(rbtn("Liderlik Tablosu", "leaderboard", style="primary", icon="📊"))
-    if is_owner(uid):
+    b.row(
+        rbtn("Liderlik", "leaderboard", style="primary", icon="📊"),
+        rbtn("Favorilerim", "favorites", style="primary", icon="⭐"),
+    )
+    b.row(
+        rbtn("Ürün Ara", "search", style="primary", icon="🔍"),
+        rbtn("Kupon Kullan", "coupon", style="success", icon="🎫"),
+    )
+    b.row(rbtn("Puan Geçmişi", "history", style="primary", icon="📈"))
+    if is_admin(uid):
         b.row(rbtn("Admin Paneli", "admin_panel", style="danger", icon="👑"))
     return b.as_markup()
 
-async def send_main_menu(msg_or_call, edit: bool = False):
-    u = msg_or_call.from_user
-    uid = u.id
-    name = u.first_name or u.full_name
+async def send_main_menu(x, edit: bool = False):
+    u = x.from_user
     text = (
-        f"{pe('👋')} <b>{pick_greeting()}, {name}!</b>\n\n"
-        f"{pe('🛒')} <i>Markete hoş geldin — burada puanların gerçek değere dönüşüyor.</i>\n"
+        f"{pe('👋')} <b>{pick_greeting()}, {u.first_name or u.full_name}!</b>\n\n"
+        f"{pe('🛒')} <i>Markete hoş geldin — puanların gerçek değere dönüşüyor.</i>\n"
         f"{pe('💎')} <i>Arkadaşlarını davet et, her davet için <b>+1 puan</b> kazan.</i>\n"
-        f"{pe('🎁')} <i>Biriken puanlarınla dilediğin ürünü al.</i>\n\n"
-        f"{pe('📌')} <b>{pick_welcome_extra()}</b>"
+        f"{pe('🎁')} <i>Puanlarınla dilediğin ürünü al.</i>"
     )
-    kb = main_menu_kb(uid)
-    if edit and isinstance(msg_or_call, CallbackQuery):
+    kb = main_menu_kb(u.id)
+    if edit and isinstance(x, CallbackQuery):
         try:
-            await msg_or_call.message.edit_text(text, reply_markup=kb)
+            await x.message.edit_text(text, reply_markup=kb)
         except TelegramBadRequest:
-            await msg_or_call.message.answer(text, reply_markup=kb)
+            await x.message.answer(text, reply_markup=kb)
     else:
-        await msg_or_call.answer(text, reply_markup=kb)
+        await x.answer(text, reply_markup=kb)
 
-# ============================================================
-# BAKIM MESAJI
-# ============================================================
 MAINTENANCE_TEXT = (
     f"{pe('🔧')} <b>Bot Bakımda!</b>\n\n"
-    f"{pe('⏳')} <i>Şu anda bot üzerinde bakım çalışması yapılıyor.</i>\n"
-    f"{pe('🚀')} <i>Kısa süre içinde tekrar hizmetinizde olacağız.</i>\n\n"
+    f"{pe('⏳')} <i>Kısa süre içinde tekrar hizmetinizde olacağız.</i>\n"
     f"{pe('🙏')} <i>Anlayışınız için teşekkürler!</i>"
 )
 
@@ -509,13 +557,12 @@ async def cmd_start(msg: Message, state: FSMContext):
 
     if is_banned(uid):
         await msg.answer(
-            f"{pe('🚫')} <b>Hesabın kapatılmış durumda kanka.</b>\n\n"
-            f"{pe('💬')} <i>Bir yanlışlık olduğunu düşünüyorsan destek üzerinden admin'e ulaşabilirsin.</i>"
+            f"{pe('🚫')} <b>Hesabın kapatılmış.</b>\n\n"
+            f"{pe('💬')} <i>Destek üzerinden admine ulaşabilirsin.</i>"
         )
         return
 
-    # Bakım modu — sadece admin geçebilir
-    if is_maintenance() and not is_owner(uid):
+    if is_maintenance() and not is_admin(uid):
         await send_maintenance(msg)
         return
 
@@ -532,12 +579,11 @@ async def cmd_start(msg: Message, state: FSMContext):
         except Exception:
             pass
 
-    if not is_owner(uid):
+    if not is_admin(uid):
         if not await check_channels(uid):
             await msg.answer(
-                f"{pe('🛑')} <b>Bir saniye kanka — önce şuralara bir uğraman lazım!</b>\n\n"
-                f"{pe('👇')} <i>Aşağıdaki kanallara/gruplara katıldıktan sonra 'Katıldım, Devam Et' butonuna bas.</i>\n\n"
-                f"{pe('💡')} <i>Not: Davet eden kişi, sen kanallara katıldıktan sonra puan kazanır.</i>",
+                f"{pe('🛑')} <b>Önce şu kanallara katıl!</b>\n\n"
+                f"{pe('👇')} <i>Katıldıktan sonra devam et butonuna bas.</i>",
                 reply_markup=await channels_kb()
             )
             return
@@ -547,12 +593,12 @@ async def cmd_start(msg: Message, state: FSMContext):
 
 @router.callback_query(F.data == "check_join")
 async def cb_check_join(call: CallbackQuery):
-    if is_maintenance() and not is_owner(call.from_user.id):
-        await call.answer("Bot bakımda, lütfen sonra tekrar deneyin.", show_alert=True)
+    if is_maintenance() and not is_admin(call.from_user.id):
+        await call.answer("Bot bakımda.", show_alert=True)
         return
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         if not await check_channels(call.from_user.id):
-            await call.answer("❌ Hâlâ katılmadığın kanallar var! Lütfen hepsine katıl.", show_alert=True)
+            await call.answer("❌ Hâlâ eksik kanallar var!", show_alert=True)
             return
         await process_pending_ref(call.from_user.id, call.from_user.full_name)
     await call.answer("✅ Teşekkürler!")
@@ -561,17 +607,9 @@ async def cb_check_join(call: CallbackQuery):
 @router.callback_query(F.data == "main_menu")
 async def cb_main(call: CallbackQuery):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
-        await call.answer("Bot bakımda, lütfen sonra tekrar deneyin.", show_alert=True)
+    if is_maintenance() and not is_admin(call.from_user.id):
+        await call.answer("Bot bakımda.", show_alert=True)
         return
-    if not is_owner(call.from_user.id):
-        if not await check_channels(call.from_user.id):
-            await call.message.edit_text(
-                f"{pe('🛑')} <b>Önce aşağıdaki kanallara/gruplara katılman gerekiyor!</b>",
-                reply_markup=await channels_kb()
-            )
-            return
-        await process_pending_ref(call.from_user.id, call.from_user.full_name)
     await send_main_menu(call, edit=True)
 
 # ============================================================
@@ -580,27 +618,60 @@ async def cb_main(call: CallbackQuery):
 @router.callback_query(F.data == "profile")
 async def cb_profile(call: CallbackQuery):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     u = DATA["users"].get(str(call.from_user.id))
     if not u:
-        await call.answer("Seni bulamadım, tekrar /start yazar mısın?", show_alert=True)
+        await call.answer("Seni bulamadım, /start yaz.", show_alert=True)
         return
     status = "Banlı 🚫" if u.get("banned") else "Aktif ✅"
+    badges = " ".join(user_badges(u))
     text = (
-        f"{pe('👤')} <b>Profilin</b>\n"
-        f"<i>Hesabının tüm detayları burada.</i>\n\n"
+        f"{pe('👤')} <b>Profilin</b>\n\n"
         f"{pe('🆔')} <b>ID:</b> <code>{u['id']}</code>\n"
         f"{pe('📝')} <b>Ad:</b> {u['name']}\n"
-        f"{pe('🔗')} <b>Kullanıcı Adı:</b> @{u['username'] or 'yok'}\n"
+        f"{pe('🔗')} <b>Username:</b> @{u['username'] or 'yok'}\n"
         f"{pe('💎')} <b>Puan:</b> <code>{u['points']}</code>\n"
-        f"{pe('👥')} <b>Davet ettiğin:</b> <code>{u['refs']}</code> kişi\n"
+        f"{pe('👥')} <b>Davet:</b> <code>{u['refs']}</code>\n"
         f"{pe('📅')} <b>Katılım:</b> {fmt_time(u['joined'])}\n"
-        f"{pe('🛡')} <b>Durum:</b> {status}"
+        f"{pe('🛡')} <b>Durum:</b> {status}\n"
+        f"{pe('🏆')} <b>Rozetler:</b> {badges}"
     )
     b = InlineKeyboardBuilder()
+    b.row(rbtn("Puan Geçmişi", "history", style="primary", icon="📈"))
     b.row(rbtn("Geri", "main_menu", style="primary", icon="🔙"))
+    await call.message.edit_text(text, reply_markup=b.as_markup())
+
+@router.callback_query(F.data == "history")
+async def cb_history(call: CallbackQuery):
+    await call.answer()
+    if is_maintenance() and not is_admin(call.from_user.id):
+        await call.answer("Bot bakımda.", show_alert=True)
+        return
+    uid = str(call.from_user.id)
+    hist = user_history(uid)
+    if not hist:
+        await call.message.edit_text(
+            f"{pe('📈')} <b>Henüz puan geçmişin yok.</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                rbtn("Geri", "profile", style="primary", icon="🔙")
+            ]])
+        )
+        return
+    lines = [f"{pe('📈')} <b>Son 20 İşlem</b>\n"]
+    for h in hist[-20:][::-1]:
+        sign = "+" if h["amount"] > 0 else ""
+        emoji = "🟢" if h["amount"] > 0 else "🔴"
+        lines.append(
+            f"{emoji} <b>{sign}{h['amount']}</b> — {h['action']}\n"
+            f"   <i>{h.get('detail', '')}</i> • {fmt_short(h['date'])}"
+        )
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("Geri", "profile", style="primary", icon="🔙"))
+    text = "\n".join(lines)
+    if len(text) > 4000:
+        text = text[:4000] + "\n..."
     await call.message.edit_text(text, reply_markup=b.as_markup())
 
 # ============================================================
@@ -609,20 +680,18 @@ async def cb_profile(call: CallbackQuery):
 @router.callback_query(F.data == "reflink")
 async def cb_reflink(call: CallbackQuery):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start={call.from_user.id}"
     u = DATA["users"].get(str(call.from_user.id), {})
     text = (
-        f"{pe('🎁')} <b>Davet Linkin</b>\n"
-        f"<i>Bu linki paylaş, her katılan için puan kazan.</i>\n\n"
+        f"{pe('🎁')} <b>Davet Linkin</b>\n\n"
         f"{pe('🔗')} <code>{link}</code>\n\n"
-        f"{pe('💎')} <b>Şu ana kadar kazandığın puan:</b> <code>{u.get('points', 0)}</code>\n"
-        f"{pe('👥')} <b>Davet ettiğin kişi:</b> <code>{u.get('refs', 0)}</code>\n\n"
-        f"{pe('💡')} <i>Her davet = 1 puan. Ne kadar çok davet, o kadar çok hediye!</i>\n"
-        f"{pe('📌')} <i>Not: Puan, davet ettiğin kişi tüm zorunlu kanallara katıldıktan sonra eklenir.</i>"
+        f"{pe('💎')} <b>Puan:</b> {u.get('points', 0)}\n"
+        f"{pe('👥')} <b>Davet:</b> {u.get('refs', 0)}\n\n"
+        f"{pe('💡')} <i>Her davet = 1 puan.</i>"
     )
     b = InlineKeyboardBuilder()
     b.row(InlineKeyboardButton(
@@ -639,13 +708,13 @@ async def cb_reflink(call: CallbackQuery):
 @router.callback_query(F.data == "market")
 async def cb_market(call: CallbackQuery):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     if not DATA["products"]:
         await call.message.edit_text(
-            f"{pe('📦')} <b>Şu an raflar boş görünüyor.</b>\n\n"
-            f"{pe('⏳')} <i>Yakında yeni ürünler eklenecek — takipte kal!</i>",
+            f"{pe('📦')} <b>Raflar boş.</b>\n\n"
+            f"{pe('⏳')} <i>Yakında yeni ürünler!</i>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 rbtn("Geri", "main_menu", style="primary", icon="🔙")
             ]])
@@ -657,7 +726,7 @@ async def cb_market(call: CallbackQuery):
     for p in DATA["products"]:
         if p["stock"] > 0:
             b.row(rbtn(
-                f"{p['name']} — {p['price']} 💎 (Stok: {p['stock']})",
+                f"{p['name']} — {p['price']} 💎 ({p['stock']})",
                 f"buy_{p['id']}", style="success", icon="✅"
             ))
         else:
@@ -667,44 +736,40 @@ async def cb_market(call: CallbackQuery):
             ))
     b.row(rbtn("Geri", "main_menu", style="primary", icon="🔙"))
     await call.message.edit_text(
-        f"{pe('🛒')} <b>Market</b>\n"
-        f"<i>Puanlarını değere dönüştür.</i>\n\n"
-        f"{pe('💎')} <b>Mevcut bakiyen:</b> <code>{balance}</code>\n\n"
-        f"{pe('👇')} <i>Bir ürün seç:</i>",
+        f"{pe('🛒')} <b>Market</b>\n\n"
+        f"{pe('💎')} <b>Bakiyen:</b> <code>{balance}</code>\n\n"
+        f"{pe('👇')} <i>Ürün seç:</i>",
         reply_markup=b.as_markup()
     )
 
 @router.callback_query(F.data.startswith("buy_"))
 async def cb_buy(call: CallbackQuery):
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     try:
         pid = int(call.data.split("_")[1])
     except (ValueError, IndexError):
-        await call.answer("Ürün bilgisi okunamadı, tekrar dene 😕", show_alert=True)
+        await call.answer("Hata!", show_alert=True)
         return
     product = next((p for p in DATA["products"] if p["id"] == pid), None)
     if not product:
-        await call.answer("Bu ürünü bulamadım, sanırım kaldırılmış 😕", show_alert=True)
+        await call.answer("Ürün yok.", show_alert=True)
         return
     u = DATA["users"].get(str(call.from_user.id))
     if not u:
-        await call.answer("Seni tanıyamadım, /start yazar mısın?", show_alert=True)
+        await call.answer("Tanımadım, /start yaz.", show_alert=True)
         return
     if product["stock"] <= 0:
-        await call.answer("Maalesef bu ürün tükendi 😔", show_alert=True)
+        await call.answer("Tükendi!", show_alert=True)
         return
     if u["points"] < product["price"]:
-        eksik = product["price"] - u["points"]
-        await call.answer(
-            f"Puanın yetmiyor kanka 😅\n{eksik} puan daha lazım.",
-            show_alert=True
-        )
+        await call.answer(f"{product['price'] - u['points']} puan daha lazım!", show_alert=True)
         return
 
     product["stock"] -= 1
     u["points"] -= product["price"]
+    add_history(str(u["id"]), "sipariş", -product["price"], product["name"])
     order = {
         "id": int(time.time() * 1000),
         "user_id": call.from_user.id,
@@ -717,15 +782,15 @@ async def cb_buy(call: CallbackQuery):
     }
     DATA["orders"].append(order)
     save_data()
+    add_log("sipariş", u["id"], product["name"])
 
     await call.message.edit_text(
-        f"{pe('✅')} <b>Siparişin alındı!</b>\n"
-        f"<i>{pick_thanks()}</i>\n\n"
+        f"{pe('✅')} <b>Sipariş alındı!</b>\n\n"
         f"{pe('📦')} <b>Ürün:</b> {product['name']}\n"
         f"{pe('💎')} <b>Ödenen:</b> {product['price']} puan\n"
-        f"{pe('💰')} <b>Kalan bakiye:</b> {u['points']}\n"
+        f"{pe('💰')} <b>Kalan:</b> {u['points']}\n"
         f"{pe('🆔')} <b>Sipariş No:</b> <code>#{order['id']}</code>\n\n"
-        f"{pe('📢')} <i>Admin en kısa sürede seninle iletişime geçecek.</i>",
+        f"{pe('📢')} <i>Admin en kısa sürede iletişime geçecek.</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("Ana Menü", "main_menu", style="primary", icon="🔙")
         ]])
@@ -740,12 +805,11 @@ async def cb_buy(call: CallbackQuery):
         await bot.send_message(
             OWNER_ID,
             f"{pe('🔔')} <b>Yeni Sipariş!</b>\n\n"
-            f"{pe('👤')} <b>Kullanıcı:</b> {order['user_name']}\n"
-            f"{pe('🆔')} <b>ID:</b> <code>{order['user_id']}</code>\n"
-            f"{pe('📦')} <b>Ürün:</b> {order['product']}\n"
-            f"{pe('💎')} <b>Fiyat:</b> {order['price']} puan\n"
-            f"{pe('🆔')} <b>Sipariş No:</b> <code>#{order['id']}</code>\n"
-            f"{pe('📅')} <b>Tarih:</b> {fmt_time(order['date'])}",
+            f"{pe('👤')} {order['user_name']}\n"
+            f"{pe('🆔')} <code>{order['user_id']}</code>\n"
+            f"{pe('📦')} {order['product']}\n"
+            f"{pe('💎')} {order['price']} puan\n"
+            f"{pe('🆔')} <code>#{order['id']}</code>",
             reply_markup=b.as_markup()
         )
     except Exception:
@@ -755,89 +819,219 @@ async def cb_buy(call: CallbackQuery):
 @router.callback_query(F.data == "my_orders")
 async def cb_my_orders(call: CallbackQuery):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
-    uid = call.from_user.id
-    orders = [o for o in DATA["orders"] if o["user_id"] == uid]
+    orders = [o for o in DATA["orders"] if o["user_id"] == call.from_user.id]
     if not orders:
         await call.message.edit_text(
-            f"{pe('📦')} <b>Henüz sipariş vermemişsin.</b>",
+            f"{pe('📦')} <b>Sipariş yok.</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 rbtn("Geri", "main_menu", style="primary", icon="🔙")
             ]])
         )
         return
-    status_icon = {"beklemede": "⏳", "onaylandi": "✅", "reddedildi": "❌"}
-    status_text = {"beklemede": "Beklemede", "onaylandi": "Onaylandı", "reddedildi": "Reddedildi"}
-    lines = [f"{pe('📦')} <b>Siparişlerin</b> ({len(orders)} adet)\n"]
+    st_map = {"beklemede": "⏳", "onaylandi": "✅", "reddedildi": "❌"}
+    st_txt = {"beklemede": "Beklemede", "onaylandi": "Onaylandı", "reddedildi": "Reddedildi"}
+    lines = [f"{pe('📦')} <b>Siparişlerin</b> ({len(orders)})\n"]
     for o in orders[-15:]:
-        st = o.get("status", "beklemede")
+        s = o.get("status", "beklemede")
         lines.append(
-            f"\n{pe(status_icon.get(st, '⏳'))} <b>{o['product']}</b>\n"
-            f"   {pe('💎')} {o['price']} puan • {pe('📅')} {fmt_time(o['date'])}\n"
-            f"   {pe('🔘')} <i>{status_text.get(st, 'Beklemede')}</i>"
+            f"\n{pe(st_map.get(s, '⏳'))} <b>{o['product']}</b>\n"
+            f"   {pe('💎')} {o['price']} • {fmt_short(o['date'])}\n"
+            f"   <i>{st_txt.get(s, '?')}</i>"
         )
     b = InlineKeyboardBuilder()
     b.row(rbtn("Geri", "main_menu", style="primary", icon="🔙"))
     await call.message.edit_text("\n".join(lines), reply_markup=b.as_markup())
 
 # ============================================================
-# LİDERLİK TABLOSU
+# FAVORİLER
+# ============================================================
+@router.callback_query(F.data == "favorites")
+async def cb_favorites(call: CallbackQuery):
+    await call.answer()
+    if is_maintenance() and not is_admin(call.from_user.id):
+        await call.answer("Bot bakımda.", show_alert=True)
+        return
+    u = DATA["users"].get(str(call.from_user.id), {})
+    favs = u.get("favorites", [])
+    if not favs:
+        await call.message.edit_text(
+            f"{pe('⭐')} <b>Favorin yok.</b>\n\n"
+            f"{pe('💡')} <i>Markette ürün seçerken favorileyebilirsin.</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                rbtn("Geri", "main_menu", style="primary", icon="🔙")
+            ]])
+        )
+        return
+    b = InlineKeyboardBuilder()
+    for pid in favs:
+        p = next((x for x in DATA["products"] if x["id"] == pid), None)
+        if p:
+            b.row(rbtn(f"{p['name']} — {p['price']} 💎", f"buy_{pid}", style="success", icon="⭐"))
+    b.row(rbtn("Geri", "main_menu", style="primary", icon="🔙"))
+    await call.message.edit_text(
+        f"{pe('⭐')} <b>Favorilerim</b>\n",
+        reply_markup=b.as_markup()
+    )
+
+# ============================================================
+# ÜRÜN ARA
+# ============================================================
+@router.callback_query(F.data == "search")
+async def cb_search(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if is_maintenance() and not is_admin(call.from_user.id):
+        await call.answer("Bot bakımda.", show_alert=True)
+        return
+    await state.set_state(UserStates.search_product)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "main_menu", style="danger", icon="❌"))
+    await call.message.edit_text(
+        f"{pe('🔍')} <b>Ürün Ara</b>\n\n"
+        f"{pe('📝')} <i>Aramak istediğin kelimeyi yaz:</i>",
+        reply_markup=b.as_markup()
+    )
+
+@router.message(UserStates.search_product)
+async def msg_search(msg: Message, state: FSMContext):
+    await state.clear()
+    q = (msg.text or "").strip().lower()
+    results = [p for p in DATA["products"] if q in p["name"].lower()]
+    if not results:
+        await msg.answer(
+            f"{pe('❌')} <b>Sonuç bulunamadı.</b>",
+            reply_markup=main_menu_kb(msg.from_user.id)
+        )
+        return
+    b = InlineKeyboardBuilder()
+    for p in results[:15]:
+        icon = "✅" if p["stock"] > 0 else "❌"
+        style = "success" if p["stock"] > 0 else "danger"
+        b.row(rbtn(f"{p['name']} — {p['price']} 💎", f"buy_{p['id']}", style=style, icon=icon))
+    b.row(rbtn("Ana Menü", "main_menu", style="primary", icon="🔙"))
+    await msg.answer(
+        f"{pe('🔍')} <b>{len(results)} sonuç bulundu</b>\n",
+        reply_markup=b.as_markup()
+    )
+
+# ============================================================
+# KUPON KULLAN
+# ============================================================
+@router.callback_query(F.data == "coupon")
+async def cb_coupon(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if is_maintenance() and not is_admin(call.from_user.id):
+        await call.answer("Bot bakımda.", show_alert=True)
+        return
+    await state.set_state(UserStates.coupon_code)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "main_menu", style="danger", icon="❌"))
+    await call.message.edit_text(
+        f"{pe('🎫')} <b>Kupon Kodu</b>\n\n"
+        f"{pe('📝')} <i>Kupon kodunu yaz:</i>",
+        reply_markup=b.as_markup()
+    )
+
+@router.message(UserStates.coupon_code)
+async def msg_coupon(msg: Message, state: FSMContext):
+    await state.clear()
+    code = (msg.text or "").strip().upper()
+    uid = str(msg.from_user.id)
+    if code not in DATA["coupons"]:
+        await msg.answer(
+            f"{pe('❌')} <b>Geçersiz kupon.</b>",
+            reply_markup=main_menu_kb(msg.from_user.id)
+        )
+        return
+    c = DATA["coupons"][code]
+    if c.get("used"):
+        await msg.answer(
+            f"{pe('❌')} <b>Kupon kullanılmış.</b>",
+            reply_markup=main_menu_kb(msg.from_user.id)
+        )
+        return
+    c["used"] = True
+    c["used_by"] = int(uid)
+    bonus = c.get("bonus", 0)
+    if bonus > 0:
+        DATA["users"][uid]["points"] += bonus
+        add_history(uid, "kupon", bonus, code)
+    save_data()
+    await msg.answer(
+        f"{pe('🎉')} <b>Kupon kullanıldı!</b>\n\n"
+        f"{pe('🎫')} {code}\n"
+        f"{pe('💎')} +{bonus} puan",
+        reply_markup=main_menu_kb(msg.from_user.id)
+    )
+
+# ============================================================
+# LİDERLİK
 # ============================================================
 @router.callback_query(F.data == "leaderboard")
 async def cb_leaderboard(call: CallbackQuery):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     users = list(DATA["users"].values())
     if not users:
-        await call.message.edit_text(
-            f"{pe('📊')} <b>Henüz kimse yok.</b>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                rbtn("Geri", "main_menu", style="primary", icon="🔙")
-            ]])
-        )
+        await call.answer("Kimse yok.", show_alert=True)
         return
     top = sorted(users, key=lambda x: x.get("points", 0), reverse=True)[:10]
     medals = ["🥇", "🥈", "🥉"]
-    lines = [f"{pe('📊')} <b>En İyi 10 Kullanıcı</b>\n<i>Puan sıralaması</i>\n"]
+    lines = [f"{pe('📊')} <b>Top 10 (Puan)</b>\n"]
     for i, u in enumerate(top, 1):
-        prefix = medals[i-1] if i <= 3 else f"{i}."
-        name = u["name"][:20]
-        lines.append(f"{prefix} <b>{name}</b> — {pe('💎')} <code>{u['points']}</code> • {pe('👥')} {u['refs']}")
+        p = medals[i-1] if i <= 3 else f"{i}."
+        lines.append(f"{p} <b>{u['name'][:20]}</b> — {pe('💎')} {u['points']}")
     b = InlineKeyboardBuilder()
+    b.row(rbtn("Davet Sıralaması", "leaderboard_refs", style="primary", icon="👥"))
+    b.row(rbtn("Geri", "main_menu", style="primary", icon="🔙"))
+    await call.message.edit_text("\n".join(lines), reply_markup=b.as_markup())
+
+@router.callback_query(F.data == "leaderboard_refs")
+async def cb_leaderboard_refs(call: CallbackQuery):
+    await call.answer()
+    users = list(DATA["users"].values())
+    top = sorted(users, key=lambda x: x.get("refs", 0), reverse=True)[:10]
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [f"{pe('👥')} <b>Top 10 (Davet)</b>\n"]
+    for i, u in enumerate(top, 1):
+        p = medals[i-1] if i <= 3 else f"{i}."
+        lines.append(f"{p} <b>{u['name'][:20]}</b> — {pe('👥')} {u['refs']}")
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("Puan Sıralaması", "leaderboard", style="primary", icon="💎"))
     b.row(rbtn("Geri", "main_menu", style="primary", icon="🔙"))
     await call.message.edit_text("\n".join(lines), reply_markup=b.as_markup())
 
 # ============================================================
-# SİPARİŞ ONAY / RED
+# SİPARİŞ ONAY/RED
 # ============================================================
 @router.callback_query(F.data.startswith("order_ok_"))
 async def cb_order_ok(call: CallbackQuery):
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         await call.answer("Yetkin yok", show_alert=True)
         return
     try:
         oid = int(call.data.split("_")[2])
     except (ValueError, IndexError):
-        await call.answer("Geçersiz sipariş", show_alert=True)
+        await call.answer("Geçersiz", show_alert=True)
         return
     order = next((o for o in DATA["orders"] if o.get("id") == oid), None)
     if not order:
-        await call.answer("Sipariş bulunamadı", show_alert=True)
+        await call.answer("Yok", show_alert=True)
         return
     order["status"] = "onaylandi"
     save_data()
+    add_log("sipariş_onay", order["user_id"], str(oid))
     await call.answer("✅ Onaylandı", show_alert=True)
     try:
         await bot.send_message(
             order["user_id"],
-            f"{pe('🎉')} <b>Siparişin onaylandı!</b>\n\n"
-            f"{pe('📦')} <b>Ürün:</b> {order['product']}\n"
-            f"{pe('🆔')} <b>Sipariş No:</b> <code>#{order['id']}</code>\n\n"
-            f"{pe('📢')} <i>En kısa sürede teslim edilecek.</i>"
+            f"{pe('🎉')} <b>Sipariş onaylandı!</b>\n\n"
+            f"{pe('📦')} {order['product']}\n"
+            f"{pe('🆔')} <code>#{order['id']}</code>"
         )
     except Exception:
         pass
@@ -848,36 +1042,38 @@ async def cb_order_ok(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("order_no_"))
 async def cb_order_no(call: CallbackQuery):
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         await call.answer("Yetkin yok", show_alert=True)
         return
     try:
         oid = int(call.data.split("_")[2])
     except (ValueError, IndexError):
-        await call.answer("Geçersiz sipariş", show_alert=True)
+        await call.answer("Geçersiz", show_alert=True)
         return
     order = next((o for o in DATA["orders"] if o.get("id") == oid), None)
     if not order:
-        await call.answer("Sipariş bulunamadı", show_alert=True)
+        await call.answer("Yok", show_alert=True)
         return
     if order.get("status") == "reddedildi":
-        await call.answer("Bu sipariş zaten reddedilmiş", show_alert=True)
+        await call.answer("Zaten reddedilmiş", show_alert=True)
         return
     order["status"] = "reddedildi"
     u = DATA["users"].get(str(order["user_id"]))
     if u:
         u["points"] += order["price"]
+        add_history(str(order["user_id"]), "iade", order["price"], order["product"])
     prod = next((p for p in DATA["products"] if p["name"] == order["product"]), None)
     if prod:
         prod["stock"] += 1
     save_data()
-    await call.answer("❌ Reddedildi ve iade yapıldı", show_alert=True)
+    add_log("sipariş_red", order["user_id"], str(oid))
+    await call.answer("❌ Reddedildi", show_alert=True)
     try:
         await bot.send_message(
             order["user_id"],
-            f"{pe('❌')} <b>Siparişin reddedildi.</b>\n\n"
-            f"{pe('📦')} <b>Ürün:</b> {order['product']}\n"
-            f"{pe('💎')} <b>İade edilen puan:</b> {order['price']}"
+            f"{pe('❌')} <b>Sipariş reddedildi.</b>\n\n"
+            f"{pe('📦')} {order['product']}\n"
+            f"{pe('💎')} İade: {order['price']}"
         )
     except Exception:
         pass
@@ -887,57 +1083,48 @@ async def cb_order_no(call: CallbackQuery):
         pass
 
 # ============================================================
-# PROMO KOD KULLANMA
+# PROMO
 # ============================================================
 @router.callback_query(F.data == "promo_code")
-async def cb_promo_code(call: CallbackQuery, state: FSMContext):
+async def cb_promo(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     await state.set_state(UserStates.promo_code)
     b = InlineKeyboardBuilder()
     b.row(rbtn("İptal", "main_menu", style="danger", icon="❌"))
     await call.message.edit_text(
-        f"{pe('🎟')} <b>Promo Kodunu Gir</b>\n\n"
-        f"{pe('📝')} <i>Elindeki kodu buraya yaz, puanlar hesabına anında gelsin:</i>",
+        f"{pe('🎟')} <b>Promo Kod</b>\n\n"
+        f"{pe('📝')} <i>Kodu yaz:</i>",
         reply_markup=b.as_markup()
     )
 
 @router.message(UserStates.promo_code)
-async def msg_promo_code(msg: Message, state: FSMContext):
+async def msg_promo(msg: Message, state: FSMContext):
     await state.clear()
     uid = str(msg.from_user.id)
     if uid not in DATA["users"]:
         ensure_user(msg)
     code = (msg.text or "").strip().upper()
-
     if code not in DATA["promo_codes"]:
-        await msg.answer(
-            f"{pe('❌')} <b>Bu kod geçerli değil kanka.</b>",
-            reply_markup=main_menu_kb(msg.from_user.id)
-        )
+        await msg.answer(f"{pe('❌')} <b>Geçersiz kod.</b>", reply_markup=main_menu_kb(msg.from_user.id))
         return
-
     promo = DATA["promo_codes"][code]
     if promo.get("used"):
-        await msg.answer(
-            f"{pe('❌')} <b>Bu kod maalesef daha önce kullanılmış.</b>",
-            reply_markup=main_menu_kb(msg.from_user.id)
-        )
+        await msg.answer(f"{pe('❌')} <b>Kod kullanılmış.</b>", reply_markup=main_menu_kb(msg.from_user.id))
         return
-
     promo["used"] = True
     promo["used_by"] = int(uid)
     promo["used_at"] = datetime.now().isoformat()
     DATA["users"][uid]["points"] += promo["amount"]
+    add_history(uid, "promo", promo["amount"], code)
     save_data()
-
     await msg.answer(
-        f"{pe('🎉')} <b>Harika! Kod işe yaradı.</b>\n\n"
-        f"{pe('🎟')} <b>Kod:</b> <code>{code}</code>\n"
-        f"{pe('💎')} <b>Kazanılan puan:</b> <code>+{promo['amount']}</code>\n"
-        f"{pe('💰')} <b>Yeni bakiyen:</b> <code>{DATA['users'][uid]['points']}</code>",
+        f"{pe('🎉')} <b>Kod kullanıldı!</b>\n\n"
+        f"{pe('🎟')} {code}\n"
+        f"{pe('💎')} +{promo['amount']}\n"
+        f"{pe('💰')} Bakiye: {DATA['users'][uid]['points']}",
         reply_markup=main_menu_kb(msg.from_user.id)
     )
 
@@ -947,15 +1134,15 @@ async def msg_promo_code(msg: Message, state: FSMContext):
 @router.callback_query(F.data == "support")
 async def cb_support(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if is_maintenance() and not is_owner(call.from_user.id):
+    if is_maintenance() and not is_admin(call.from_user.id):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     await state.set_state(UserStates.support)
     b = InlineKeyboardBuilder()
     b.row(rbtn("İptal", "main_menu", style="danger", icon="❌"))
     await call.message.edit_text(
-        f"{pe('💬')} <b>Destek Hattı</b>\n\n"
-        f"{pe('📝')} <i>Yaşadığın sorunu buraya yaz, admin en kısa sürede dönüş yapar.</i>",
+        f"{pe('💬')} <b>Destek</b>\n\n"
+        f"{pe('📝')} <i>Sorununu yaz:</i>",
         reply_markup=b.as_markup()
     )
 
@@ -983,17 +1170,16 @@ async def msg_support(msg: Message, state: FSMContext):
         ))
         await bot.send_message(
             OWNER_ID,
-            f"{pe('💬')} <b>Yeni Destek Mesajı</b>\n\n"
-            f"{pe('👤')} <b>Gönderen:</b> {ticket['user_name']}\n"
-            f"{pe('🆔')} <b>ID:</b> <code>{ticket['user_id']}</code>\n\n"
-            f"{pe('📝')} <b>Mesaj:</b>\n<blockquote>{text}</blockquote>",
+            f"{pe('💬')} <b>Destek</b>\n\n"
+            f"{pe('👤')} {ticket['user_name']}\n"
+            f"{pe('🆔')} <code>{ticket['user_id']}</code>\n\n"
+            f"{pe('📝')} <blockquote>{text}</blockquote>",
             reply_markup=b.as_markup()
         )
     except Exception:
         pass
     await msg.answer(
-        f"{pe('✅')} <b>Mesajın ulaştı!</b>\n\n"
-        f"{pe('⏳')} <i>Admin en kısa sürede dönüş yapacak.</i>",
+        f"{pe('✅')} <b>Mesaj ulaştı!</b>",
         reply_markup=main_menu_kb(msg.from_user.id)
     )
 
@@ -1012,7 +1198,11 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
     )
     b.row(
         rbtn("Kullanıcı Listesi", "adm_users", style="primary", icon="👥"),
+        rbtn("Kullanıcı Ara", "adm_find_user", style="primary", icon="🔍"),
+    )
+    b.row(
         rbtn("Zorunlu Kanal Ekle", "adm_add_channel", style="success", icon="📢"),
+        rbtn("Kanalları Gör", "adm_view_channels", style="primary", icon="📋"),
     )
     b.row(
         rbtn("Banla", "adm_ban", style="danger", icon="🚫"),
@@ -1023,10 +1213,13 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
         rbtn("Puan Eksilt", "adm_remove_points", style="danger", icon="➖"),
     )
     b.row(
-        rbtn("Promo Kod Oluştur", "adm_create_promo", style="success", icon="🎟"),
-        rbtn("Kanalları Gör", "adm_view_channels", style="primary", icon="📋"),
+        rbtn("Promo Oluştur", "adm_create_promo", style="success", icon="🎟"),
+        rbtn("Kupon Oluştur", "adm_create_coupon", style="success", icon="🎫"),
     )
-    # Yeni: Bakım Modu + Duyuru
+    b.row(
+        rbtn("Kategori Ekle", "adm_add_category", style="success", icon="📁"),
+        rbtn("Oto Cevap Ekle", "adm_add_auto_reply", style="primary", icon="🤖"),
+    )
     maint_style = "danger" if not is_maintenance() else "success"
     maint_text = "Bakıma Al" if not is_maintenance() else "Bakımdan Çıkar"
     maint_icon = "🔧" if not is_maintenance() else "🚀"
@@ -1034,176 +1227,403 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
         rbtn(maint_text, "adm_toggle_maintenance", style=maint_style, icon=maint_icon),
         rbtn("Duyuru Gönder", "adm_broadcast", style="success", icon="📢"),
     )
-    b.row(rbtn("İstatistikler", "adm_stats", style="primary", icon="📊"))
+    b.row(
+        rbtn("İstatistikler", "adm_stats", style="primary", icon="📊"),
+        rbtn("Yedek İndir", "adm_backup", style="primary", icon="💾"),
+    )
+    b.row(rbtn("Logları Gör", "adm_logs", style="primary", icon="📜"))
     b.row(rbtn("Ana Menü", "main_menu", style="primary", icon="🔙"))
     return b.as_markup()
 
 @router.callback_query(F.data == "admin_panel")
 async def cb_admin(call: CallbackQuery):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         await call.answer("❌ Yetkin yok!", show_alert=True)
         return
     maint = "🟢 Açık" if not is_maintenance() else "🔴 Bakımda"
     text = (
         f"{pe('👑')} <b>Admin Paneli</b>\n\n"
-        f"{pe('🔧')} <b>Bakım Durumu:</b> {maint}\n\n"
-        f"{pe('📦')} <i>Ürünleri yönet</i>\n"
-        f"{pe('👥')} <i>Kullanıcıları görüntüle</i>\n"
-        f"{pe('📢')} <i>Duyuru gönder</i>\n"
-        f"{pe('🔧')} <i>Bakım modunu aç/kapat</i>\n"
-        f"{pe('💎')} <i>Puan ver / eksilt</i>\n"
-        f"{pe('📊')} <i>İstatistikleri gör</i>\n\n"
-        f"{pe('👇')} <b>Bir işlem seç:</b>"
+        f"{pe('🔧')} <b>Bakım:</b> {maint}\n"
+        f"{pe('👥')} <b>Kullanıcı:</b> {len(DATA['users'])}\n"
+        f"{pe('📦')} <b>Ürün:</b> {len(DATA['products'])}\n"
+        f"{pe('🛒')} <b>Sipariş:</b> {len(DATA['orders'])}\n\n"
+        f"{pe('👇')} <b>İşlem seç:</b>"
     )
     await call.message.edit_text(text, reply_markup=admin_panel_kb())
 
 # ============================================================
-# BAKIM MODU AÇ/KAPAT
+# BAKIM
 # ============================================================
 @router.callback_query(F.data == "adm_toggle_maintenance")
-async def cb_toggle_maintenance(call: CallbackQuery):
-    if not is_owner(call.from_user.id):
+async def cb_toggle_maint(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
         await call.answer("Yetkin yok", show_alert=True)
         return
     DATA["maintenance"] = not is_maintenance()
     save_data()
-    state_txt = "🔴 Bakım modu AÇILDI" if DATA["maintenance"] else "🟢 Bakım modu KAPATILDI"
-    await call.answer(f"{state_txt}", show_alert=True)
-    # Paneli yenile
+    add_log("bakım", call.from_user.id, "aç" if DATA["maintenance"] else "kapat")
+    txt = "🔴 Bakım açıldı" if DATA["maintenance"] else "🟢 Bakım kapatıldı"
+    await call.answer(txt, show_alert=True)
     await cb_admin(call)
 
 # ============================================================
-# DUYURU GÖNDER
+# DUYURU
 # ============================================================
 @router.callback_query(F.data == "adm_broadcast")
 async def adm_broadcast(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.broadcast)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
     await call.message.edit_text(
-        f"{pe('📢')} <b>Duyuru Gönder</b>\n\n"
-        f"{pe('📝')} <i>Göndermek istediğin mesajı yaz.</i>\n\n"
-        f"{pe('💡')} <b>Desteklenen:</b> Tüm karakterler (boşluk, #, +, -, _, (, ), enter...)\n"
-        f"{pe('⚠️')} <i>Mesaj HTML olarak gönderilecek. &lt;b&gt;, &lt;i&gt; gibi etiketler çalışır.</i>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            rbtn("İptal", "admin_panel", style="danger", icon="❌")
-        ]])
+        f"{pe('📢')} <b>Duyuru</b>\n\n"
+        f"{pe('📝')} <i>Mesajı yaz (HTML destekli):</i>",
+        reply_markup=b.as_markup()
     )
 
 @router.message(AdminStates.broadcast)
 async def msg_broadcast(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     text = msg.html_text if msg.text else (msg.html_caption or "")
     if not text:
-        await msg.answer(f"{pe('❌')} Boş mesaj gönderilemez!")
+        await msg.answer(f"{pe('❌')} Boş mesaj!")
         return
     await state.clear()
 
     user_ids = [int(k) for k in DATA["users"].keys()]
     total = len(user_ids)
-    success = 0
-    failed = 0
+    success = failed = 0
 
     status_msg = await msg.answer(
-        f"{pe('📢')} <b>Duyuru gönderiliyor...</b>\n\n"
-        f"{pe('⏳')} <i>0 / {total}</i>"
+        f"{pe('📢')} <b>Gönderiliyor...</b>\n\n0 / {total}"
     )
 
     for i, uid in enumerate(user_ids, 1):
         try:
             await bot.send_message(
-                uid,
-                f"{pe('📢')} <b>Duyuru</b>\n\n{text}",
+                uid, f"{pe('📢')} <b>Duyuru</b>\n\n{text}",
                 disable_web_page_preview=True
             )
             success += 1
-        except TelegramForbiddenError:
-            failed += 1
         except Exception:
             failed += 1
-
-        # Her 25 kullanıcıda bir ilerlemeyi güncelle
         if i % 25 == 0 or i == total:
             try:
                 await status_msg.edit_text(
-                    f"{pe('📢')} <b>Duyuru gönderiliyor...</b>\n\n"
-                    f"{pe('⏳')} <i>{i} / {total}</i>\n"
-                    f"{pe('✅')} Başarılı: {success}\n"
-                    f"{pe('❌')} Başarısız: {failed}"
+                    f"{pe('📢')} <b>Gönderiliyor...</b>\n\n"
+                    f"{pe('⏳')} {i}/{total}\n"
+                    f"{pe('✅')} {success}\n"
+                    f"{pe('❌')} {failed}"
                 )
             except Exception:
                 pass
         await asyncio.sleep(0.05)
 
     await status_msg.edit_text(
-        f"{pe('✅')} <b>Duyuru tamamlandı!</b>\n\n"
-        f"{pe('👥')} <b>Toplam:</b> {total}\n"
-        f"{pe('✅')} <b>Başarılı:</b> {success}\n"
-        f"{pe('❌')} <b>Başarısız:</b> {failed}",
+        f"{pe('✅')} <b>Tamamlandı!</b>\n\n"
+        f"{pe('👥')} {total}\n"
+        f"{pe('✅')} {success}\n"
+        f"{pe('❌')} {failed}",
         reply_markup=admin_panel_kb()
     )
 
 # ============================================================
-# İSTATİSTİKLER
+# YEDEK İNDİR
+# ============================================================
+@router.callback_query(F.data == "adm_backup")
+async def adm_backup(call: CallbackQuery):
+    await call.answer()
+    if not is_admin(call.from_user.id):
+        return
+    try:
+        with open(DATA_FILE, "rb") as f:
+            content = f.read()
+        await call.message.answer_document(
+            BufferedInputFile(content, filename=f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"),
+            caption=f"{pe('💾')} <b>Yedek</b>"
+        )
+    except Exception as e:
+        await call.answer(f"Hata: {e}", show_alert=True)
+
+# ============================================================
+# LOGLAR
+# ============================================================
+@router.callback_query(F.data == "adm_logs")
+async def adm_logs(call: CallbackQuery):
+    await call.answer()
+    if not is_admin(call.from_user.id):
+        return
+    logs = DATA.get("logs", [])
+    if not logs:
+        await call.answer("Log yok.", show_alert=True)
+        return
+    lines = [f"{pe('📜')} <b>Son 30 Log</b>\n"]
+    for l in logs[-30:][::-1]:
+        lines.append(
+            f"• <b>{l['action']}</b> {fmt_short(l['date'])}\n"
+            f"   <i>{l.get('detail', '')}</i>"
+        )
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("Geri", "admin_panel", style="primary", icon="🔙"))
+    text = "\n".join(lines)
+    if len(text) > 4000:
+        text = text[:4000] + "\n..."
+    await call.message.edit_text(text, reply_markup=b.as_markup())
+
+# ============================================================
+# KULLANICI ARA
+# ============================================================
+@router.callback_query(F.data == "adm_find_user")
+async def adm_find_user(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.find_user)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
+    await call.message.edit_text(
+        f"{pe('🔍')} <b>Kullanıcı Ara</b>\n\n"
+        f"{pe('📝')} <i>ID, @username veya isim yaz:</i>",
+        reply_markup=b.as_markup()
+    )
+
+@router.message(AdminStates.find_user)
+async def msg_find_user(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    await state.clear()
+    q = (msg.text or "").strip().lower()
+    results = []
+    for k, u in DATA["users"].items():
+        if (q == k or q in u.get("name", "").lower() or q == u.get("username", "").lower()):
+            results.append(u)
+    if not results:
+        await msg.answer(f"{pe('❌')} Bulunamadı!", reply_markup=admin_panel_kb())
+        return
+    lines = [f"{pe('🔍')} <b>{len(results)} sonuç</b>\n"]
+    for u in results[:10]:
+        lines.append(
+            f"\n{pe('👤')} <b>{u['name']}</b>\n"
+            f"   {pe('🆔')} <code>{u['id']}</code>\n"
+            f"   {pe('💎')} {u['points']} • {pe('👥')} {u['refs']}"
+        )
+    await msg.answer("\n".join(lines), reply_markup=admin_panel_kb())
+
+# ============================================================
+# KUPON OLUŞTUR
+# ============================================================
+@router.callback_query(F.data == "adm_create_coupon")
+async def adm_create_coupon(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.create_coupon_code)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
+    await call.message.edit_text(
+        f"{pe('🎫')} <b>Kupon Oluştur 1/2</b>\n\n"
+        f"{pe('📝')} <i>Kupon kodu yaz:</i>",
+        reply_markup=b.as_markup()
+    )
+
+@router.message(AdminStates.create_coupon_code)
+async def msg_coupon_code(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    code = (msg.text or "").strip().upper()
+    if not code or len(code) < 3:
+        await msg.answer(f"{pe('❌')} En az 3 karakter!")
+        return
+    if code in DATA["coupons"]:
+        await msg.answer(f"{pe('❌')} Zaten var!")
+        return
+    await state.update_data(coupon_code=code)
+    await state.set_state(AdminStates.create_coupon_percent)
+    await msg.answer(
+        f"{pe('🎫')} <b>Kupon Oluştur 2/2</b>\n\n"
+        f"{pe('💎')} <i>Kaç puan bonus versin?</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            rbtn("İptal", "admin_panel", style="danger", icon="❌")
+        ]])
+    )
+
+@router.message(AdminStates.create_coupon_percent)
+async def msg_coupon_percent(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    try:
+        amt = int((msg.text or "").strip())
+        if amt <= 0:
+            raise ValueError
+    except Exception:
+        await msg.answer(f"{pe('❌')} Geçerli sayı!")
+        return
+    data = await state.get_data()
+    code = data.get("coupon_code")
+    await state.clear()
+    DATA["coupons"][code] = {
+        "bonus": amt, "used": False,
+        "created_at": datetime.now().isoformat()
+    }
+    save_data()
+    await msg.answer(
+        f"{pe('✅')} <b>Kupon oluşturuldu!</b>\n\n"
+        f"{pe('🎫')} {code}\n"
+        f"{pe('💎')} +{amt} puan",
+        reply_markup=admin_panel_kb()
+    )
+
+# ============================================================
+# KATEGORİ EKLE
+# ============================================================
+@router.callback_query(F.data == "adm_add_category")
+async def adm_add_category(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.add_category)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
+    await call.message.edit_text(
+        f"{pe('📁')} <b>Kategori Ekle</b>\n\n"
+        f"{pe('📝')} <i>Kategori adı yaz:</i>",
+        reply_markup=b.as_markup()
+    )
+
+@router.message(AdminStates.add_category)
+async def msg_add_category(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    name = (msg.text or "").strip()
+    await state.clear()
+    if not name:
+        await msg.answer(f"{pe('❌')} Boş olamaz!")
+        return
+    if "categories" not in DATA:
+        DATA["categories"] = []
+    DATA["categories"].append(name)
+    save_data()
+    await msg.answer(
+        f"{pe('✅')} <b>Kategori eklendi!</b>\n\n"
+        f"{pe('📁')} {name}",
+        reply_markup=admin_panel_kb()
+    )
+
+# ============================================================
+# OTOMATİK CEVAP
+# ============================================================
+@router.callback_query(F.data == "adm_add_auto_reply")
+async def adm_add_auto_reply(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.add_auto_reply_word)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
+    await call.message.edit_text(
+        f"{pe('🤖')} <b>Oto Cevap 1/2</b>\n\n"
+        f"{pe('📝')} <i>Anahtar kelime yaz (küçük harf):</i>",
+        reply_markup=b.as_markup()
+    )
+
+@router.message(AdminStates.add_auto_reply_word)
+async def msg_auto_word(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    word = (msg.text or "").strip().lower()
+    if not word:
+        await msg.answer(f"{pe('❌')} Boş!")
+        return
+    await state.update_data(ar_word=word)
+    await state.set_state(AdminStates.add_auto_reply_answer)
+    await msg.answer(
+        f"{pe('🤖')} <b>Oto Cevap 2/2</b>\n\n"
+        f"{pe('🔑')} Kelime: <code>{word}</code>\n"
+        f"{pe('📝')} <i>Cevap yaz:</i>"
+    )
+
+@router.message(AdminStates.add_auto_reply_answer)
+async def msg_auto_answer(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    answer = msg.text or msg.caption or ""
+    data = await state.get_data()
+    word = data.get("ar_word")
+    await state.clear()
+    if not word or not answer:
+        await msg.answer(f"{pe('❌')} Hatalı!", reply_markup=admin_panel_kb())
+        return
+    if "auto_replies" not in DATA:
+        DATA["auto_replies"] = {}
+    DATA["auto_replies"][word] = answer
+    save_data()
+    await msg.answer(
+        f"{pe('✅')} <b>Oto cevap eklendi!</b>\n\n"
+        f"{pe('🔑')} {word}\n"
+        f"{pe('💬')} {answer}",
+        reply_markup=admin_panel_kb()
+    )
+
+# ============================================================
+# İSTATİSTİK
 # ============================================================
 @router.callback_query(F.data == "adm_stats")
 async def adm_stats(call: CallbackQuery):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
-    total_users = len(DATA["users"])
-    banned_users = sum(1 for u in DATA["users"].values() if u.get("banned"))
-    total_products = len(DATA["products"])
-    total_orders = len(DATA["orders"])
-    pending_orders = sum(1 for o in DATA["orders"] if o.get("status", "beklemede") == "beklemede")
-    approved_orders = sum(1 for o in DATA["orders"] if o.get("status") == "onaylandi")
-    rejected_orders = sum(1 for o in DATA["orders"] if o.get("status") == "reddedildi")
-    total_points = sum(u.get("points", 0) for u in DATA["users"].values())
-    total_promos = len(DATA["promo_codes"])
-    used_promos = sum(1 for p in DATA["promo_codes"].values() if p.get("used"))
-    total_support = len(DATA["support_tickets"])
-    pending_refs = len(DATA["pending_refs"])
+    tu = len(DATA["users"])
+    bu = sum(1 for u in DATA["users"].values() if u.get("banned"))
+    tp = len(DATA["products"])
+    to = len(DATA["orders"])
+    po = sum(1 for o in DATA["orders"] if o.get("status", "beklemede") == "beklemede")
+    ao = sum(1 for o in DATA["orders"] if o.get("status") == "onaylandi")
+    ro = sum(1 for o in DATA["orders"] if o.get("status") == "reddedildi")
+    pts = sum(u.get("points", 0) for u in DATA["users"].values())
+    tpr = len(DATA["promo_codes"])
+    upr = sum(1 for p in DATA["promo_codes"].values() if p.get("used"))
+    ts = len(DATA["support_tickets"])
+    pr = len(DATA["pending_refs"])
+    tc = len(DATA.get("coupons", {}))
     maint = "🔴 Evet" if is_maintenance() else "🟢 Hayır"
 
     text = (
         f"{pe('📊')} <b>İstatistikler</b>\n\n"
-        f"{pe('🔧')} <b>Bakım Modu:</b> {maint}\n\n"
-        f"{pe('👥')} <b>Kullanıcılar:</b> <code>{total_users}</code> (Banlı: {banned_users})\n"
-        f"{pe('💎')} <b>Toplam Puan:</b> <code>{total_points}</code>\n"
-        f"{pe('📦')} <b>Ürünler:</b> <code>{total_products}</code>\n"
-        f"{pe('⏳')} <b>Bekleyen Davet:</b> <code>{pending_refs}</code>\n\n"
-        f"{pe('🛒')} <b>Siparişler:</b> <code>{total_orders}</code>\n"
-        f"   ⏳ Beklemede: <code>{pending_orders}</code>\n"
-        f"   ✅ Onaylandı: <code>{approved_orders}</code>\n"
-        f"   ❌ Reddedildi: <code>{rejected_orders}</code>\n\n"
-        f"{pe('🎟')} <b>Promo Kodlar:</b> <code>{total_promos}</code> (Kullanılan: {used_promos})\n"
-        f"{pe('💬')} <b>Destek Mesajları:</b> <code>{total_support}</code>"
+        f"{pe('🔧')} <b>Bakım:</b> {maint}\n\n"
+        f"{pe('👥')} <b>Kullanıcı:</b> {tu} (Banlı: {bu})\n"
+        f"{pe('💎')} <b>Toplam Puan:</b> {pts}\n"
+        f"{pe('📦')} <b>Ürün:</b> {tp}\n"
+        f"{pe('⏳')} <b>Bekleyen Davet:</b> {pr}\n\n"
+        f"{pe('🛒')} <b>Sipariş:</b> {to}\n"
+        f"   ⏳ {po} • ✅ {ao} • ❌ {ro}\n\n"
+        f"{pe('🎟')} <b>Promo:</b> {tpr} (Kullanılan: {upr})\n"
+        f"{pe('🎫')} <b>Kupon:</b> {tc}\n"
+        f"{pe('💬')} <b>Destek:</b> {ts}"
     )
     b = InlineKeyboardBuilder()
     b.row(rbtn("Geri", "admin_panel", style="primary", icon="🔙"))
     await call.message.edit_text(text, reply_markup=b.as_markup())
 
 # ============================================================
-# STOK GÜNCELLE
+# STOK
 # ============================================================
 @router.callback_query(F.data == "adm_update_stock")
 async def adm_update_stock(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     if not DATA["products"]:
-        await call.answer("❌ Hiç ürün yok!", show_alert=True)
+        await call.answer("Ürün yok!", show_alert=True)
         return
     await state.set_state(AdminStates.update_stock)
     await call.message.edit_text(
         f"{pe('🔄')} <b>Stok Güncelle</b>\n\n"
-        f"{pe('📝')} <i>Şu formatta gönder:</i>\n"
-        f"<code>ürün_id|yeni_stok</code>\n\n"
-        f"{pe('💡')} <b>Mevcut Ürünler:</b>\n" +
-        "\n".join([f"<code>{p['id']}</code> - {p['name']} (Stok: {p['stock']})" for p in DATA["products"]]),
+        f"{pe('📝')} <code>id|yeni_stok</code>\n\n" +
+        "\n".join([f"<code>{p['id']}</code> - {p['name']} ({p['stock']})" for p in DATA["products"]]),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("İptal", "admin_panel", style="danger", icon="❌")
         ]])
@@ -1211,47 +1631,42 @@ async def adm_update_stock(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.update_stock)
 async def msg_update_stock(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     try:
         parts = [p.strip() for p in msg.text.split("|")]
-        if len(parts) != 2:
-            raise ValueError
-        pid, new_stock = int(parts[0]), int(parts[1])
-        if new_stock < 0:
-            raise ValueError
+        pid, ns = int(parts[0]), int(parts[1])
+        if ns < 0: raise ValueError
     except Exception:
-        await msg.answer(f"{pe('❌')} Hatalı format! Örnek: <code>1|50</code>")
+        await msg.answer(f"{pe('❌')} Format: <code>1|50</code>")
         return
     await state.clear()
     product = next((p for p in DATA["products"] if p["id"] == pid), None)
     if not product:
-        await msg.answer(f"{pe('❌')} Ürün bulunamadı!", reply_markup=admin_panel_kb())
+        await msg.answer(f"{pe('❌')} Bulunamadı!", reply_markup=admin_panel_kb())
         return
-    product["stock"] = new_stock
+    product["stock"] = ns
     save_data()
     await msg.answer(
-        f"{pe('✅')} <b>Stok güncellendi!</b>\n\n"
-        f"{pe('📦')} <b>Ürün:</b> {product['name']}\n"
-        f"{pe('📊')} <b>Yeni Stok:</b> {new_stock}",
+        f"{pe('✅')} Stok: {ns}",
         reply_markup=admin_panel_kb()
     )
 
 # ============================================================
-# PROMO LİSTELE
+# PROMO LİSTE
 # ============================================================
 @router.callback_query(F.data == "adm_list_promos")
 async def adm_list_promos(call: CallbackQuery):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     if not DATA["promo_codes"]:
-        await call.answer("Hiç promo kod yok!", show_alert=True)
+        await call.answer("Promo yok.", show_alert=True)
         return
-    lines = [f"{pe('🎟')} <b>Promo Kodlar ({len(DATA['promo_codes'])})</b>\n"]
+    lines = [f"{pe('🎟')} <b>Promolar ({len(DATA['promo_codes'])})</b>\n"]
     for code, p in DATA["promo_codes"].items():
-        status = "✅ Kullanıldı" if p.get("used") else "🟢 Aktif"
-        lines.append(f"\n{pe('🔹')} <code>{code}</code> — {pe('💎')} {p['amount']} puan\n   {status}")
+        st = "✅" if p.get("used") else "🟢"
+        lines.append(f"\n{st} <code>{code}</code> — {p['amount']} puan")
     b = InlineKeyboardBuilder()
     for code in list(DATA["promo_codes"].keys())[:15]:
         b.row(rbtn(f"{code} Sil", f"delpromo_{code}", style="danger", icon="🗑"))
@@ -1263,7 +1678,7 @@ async def adm_list_promos(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("delpromo_"))
 async def cb_del_promo(call: CallbackQuery):
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     code = call.data[len("delpromo_"):]
     if code in DATA["promo_codes"]:
@@ -1278,15 +1693,13 @@ async def cb_del_promo(call: CallbackQuery):
 @router.callback_query(F.data == "adm_add_product")
 async def adm_add_product(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.add_product)
     await call.message.edit_text(
         f"{pe('📦')} <b>Ürün Ekle</b>\n\n"
-        f"{pe('📝')} <i>Şu formatta gönder:</i>\n"
-        f"<code>ürün adı|stok|fiyat</code>\n\n"
-        f"{pe('💡')} <b>Örnek:</b>\n"
-        f"<code>Steam Kart 50TL|10|500</code>",
+        f"{pe('📝')} <code>ad|stok|fiyat</code>\n\n"
+        f"{pe('💡')} <code>Steam Kart|10|500</code>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("İptal", "admin_panel", style="danger", icon="❌")
         ]])
@@ -1294,31 +1707,24 @@ async def adm_add_product(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.add_product)
 async def msg_add_product(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     try:
         parts = [p.strip() for p in msg.text.split("|")]
-        if len(parts) != 3:
-            raise ValueError
         name, stock, price = parts[0], int(parts[1]), int(parts[2])
-        if not name or stock < 0 or price <= 0:
-            raise ValueError
+        if not name or stock < 0 or price <= 0: raise ValueError
     except Exception:
-        await msg.answer(
-            f"{pe('❌')} <b>Hatalı format!</b>\n\n"
-            f"{pe('📝')} Şu formatta gönder:\n"
-            f"<code>ürün adı|stok|fiyat</code>"
-        )
+        await msg.answer(f"{pe('❌')} Format: <code>ad|stok|fiyat</code>")
         return
     await state.clear()
     pid = max([p["id"] for p in DATA["products"]], default=0) + 1
     DATA["products"].append({"id": pid, "name": name, "stock": stock, "price": price})
     save_data()
     await msg.answer(
-        f"{pe('✅')} <b>Ürün Eklendi!</b>\n\n"
-        f"{pe('📦')} <b>Ürün:</b> {name}\n"
-        f"{pe('📊')} <b>Stok:</b> {stock}\n"
-        f"{pe('💎')} <b>Fiyat:</b> {price} puan",
+        f"{pe('✅')} <b>Eklendi!</b>\n\n"
+        f"{pe('📦')} {name}\n"
+        f"{pe('📊')} {stock} adet\n"
+        f"{pe('💎')} {price} puan",
         reply_markup=admin_panel_kb()
     )
 
@@ -1328,60 +1734,59 @@ async def msg_add_product(msg: Message, state: FSMContext):
 @router.callback_query(F.data == "adm_remove_product")
 async def adm_remove_product(call: CallbackQuery):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     if not DATA["products"]:
-        await call.answer("❌ Hiç ürün yok!", show_alert=True)
+        await call.answer("Ürün yok!", show_alert=True)
         return
     b = InlineKeyboardBuilder()
     for p in DATA["products"]:
-        b.row(rbtn(f"{p['name']} (Stok: {p['stock']})", f"delprod_{p['id']}", style="danger", icon="🗑"))
+        b.row(rbtn(f"{p['name']} ({p['stock']})", f"delprod_{p['id']}", style="danger", icon="🗑"))
     b.row(rbtn("Geri", "admin_panel", style="primary", icon="🔙"))
     await call.message.edit_text(
-        f"{pe('🗑')} <b>Ürün Çıkar</b>\n\n"
-        f"{pe('👇')} <i>Silmek istediğin ürünü seç:</i>",
+        f"{pe('🗑')} <b>Ürün Sil</b>\n\n{pe('👇')} <i>Seç:</i>",
         reply_markup=b.as_markup()
     )
 
 @router.callback_query(F.data.startswith("delprod_"))
 async def cb_del_product(call: CallbackQuery):
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     try:
         pid = int(call.data.split("_")[1])
     except (ValueError, IndexError):
-        await call.answer("Geçersiz ürün", show_alert=True)
+        await call.answer("Geçersiz", show_alert=True)
         return
     DATA["products"] = [p for p in DATA["products"] if p["id"] != pid]
     save_data()
-    await call.answer("✅ Ürün silindi!", show_alert=True)
+    await call.answer("✅ Silindi!", show_alert=True)
     await call.message.edit_text(
-        f"{pe('✅')} <b>Ürün silindi!</b>",
+        f"{pe('✅')} Silindi!",
         reply_markup=admin_panel_kb()
     )
 
 # ============================================================
-# KULLANICI LİSTESİ
+# KULLANICI LİSTE
 # ============================================================
 @router.callback_query(F.data == "adm_users")
 async def adm_users(call: CallbackQuery):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     users = DATA["users"]
     if not users:
-        await call.answer("Hiç kullanıcı yok!", show_alert=True)
+        await call.answer("Kimse yok.", show_alert=True)
         return
     user_list = list(users.values())[:20]
-    lines = [f"{pe('👥')} <b>Kullanıcı Listesi ({len(users)} toplam)</b>\n"]
+    lines = [f"{pe('👥')} <b>Kullanıcılar ({len(users)})</b>\n"]
     for u in user_list:
         banned = " 🚫" if u.get("banned") else ""
         lines.append(
-            f"{pe('👤')} <b>{u['name']}</b>{banned}\n"
-            f"   {pe('🆔')} <code>{u['id']}</code> | {pe('💎')} {u['points']} puan | {pe('👥')} {u['refs']} ref"
+            f"\n{pe('👤')} <b>{u['name']}</b>{banned}\n"
+            f"   {pe('🆔')} <code>{u['id']}</code> • {pe('💎')} {u['points']} • {pe('👥')} {u['refs']}"
         )
     if len(users) > 20:
-        lines.append(f"\n{pe('💡')} <i>İlk 20 kullanıcı gösteriliyor. Toplam {len(users)} kullanıcı var.</i>")
+        lines.append(f"\n{pe('💡')} <i>İlk 20. Toplam {len(users)}</i>")
     b = InlineKeyboardBuilder()
     b.row(rbtn("Geri", "admin_panel", style="primary", icon="🔙"))
     text = "\n".join(lines)
@@ -1390,129 +1795,103 @@ async def adm_users(call: CallbackQuery):
     await call.message.edit_text(text, reply_markup=b.as_markup())
 
 # ============================================================
-# BANLA
+# BAN
 # ============================================================
 @router.callback_query(F.data == "adm_ban")
 async def adm_ban(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.ban_user)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
     await call.message.edit_text(
-        f"{pe('🚫')} <b>Kullanıcı Banla</b>\n\n"
-        f"{pe('📝')} <i>Kullanıcının ID'sini veya @kullanıcıadını gönder:</i>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            rbtn("İptal", "admin_panel", style="danger", icon="❌")
-        ]])
+        f"{pe('🚫')} <b>Banla</b>\n\n"
+        f"{pe('📝')} <i>ID veya @username:</i>",
+        reply_markup=b.as_markup()
     )
 
 @router.message(AdminStates.ban_user)
 async def msg_ban(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
-    target = msg.text.strip()
+    target = (msg.text or "").strip()
     await state.clear()
     uid = None
     if target.startswith("@"):
-        uname = target[1:].lower()
         for k, u in DATA["users"].items():
-            if u.get("username", "").lower() == uname:
-                uid = k
-                break
-    else:
-        if target.isdigit():
-            uid = target
+            if u.get("username", "").lower() == target[1:].lower():
+                uid = k; break
+    elif target.isdigit():
+        uid = target
     if not uid or uid not in DATA["users"]:
-        await msg.answer(f"{pe('❌')} <b>Kullanıcı bulunamadı!</b>", reply_markup=admin_panel_kb())
+        await msg.answer(f"{pe('❌')} Bulunamadı!", reply_markup=admin_panel_kb())
         return
     DATA["users"][uid]["banned"] = True
     save_data()
     try:
-        await bot.send_message(
-            int(uid),
-            f"{pe('🚫')} <b>Hesabın Banlandı!</b>\n\n"
-            f"{pe('💬')} <i>Sebep: Kurallara aykırı davranış.</i>"
-        )
+        await bot.send_message(int(uid), f"{pe('🚫')} <b>Banlandın!</b>")
     except Exception:
         pass
-    u = DATA["users"][uid]
     await msg.answer(
-        f"{pe('✅')} <b>Kullanıcı Banlandı!</b>\n\n"
-        f"{pe('👤')} <b>{u['name']}</b>\n"
-        f"{pe('🆔')} <code>{u['id']}</code>",
+        f"{pe('✅')} Banlandı: <code>{uid}</code>",
         reply_markup=admin_panel_kb()
     )
 
-# ============================================================
-# BAN KALDIR
-# ============================================================
 @router.callback_query(F.data == "adm_unban")
 async def adm_unban(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.unban_user)
+    b = InlineKeyboardBuilder()
+    b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
     await call.message.edit_text(
         f"{pe('✅')} <b>Ban Kaldır</b>\n\n"
-        f"{pe('📝')} <i>Kullanıcının ID'sini veya @kullanıcıadını gönder:</i>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            rbtn("İptal", "admin_panel", style="danger", icon="❌")
-        ]])
+        f"{pe('📝')} <i>ID veya @username:</i>",
+        reply_markup=b.as_markup()
     )
 
 @router.message(AdminStates.unban_user)
 async def msg_unban(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
-    target = msg.text.strip()
+    target = (msg.text or "").strip()
     await state.clear()
     uid = None
     if target.startswith("@"):
-        uname = target[1:].lower()
         for k, u in DATA["users"].items():
-            if u.get("username", "").lower() == uname:
-                uid = k
-                break
-    else:
-        if target.isdigit():
-            uid = target
+            if u.get("username", "").lower() == target[1:].lower():
+                uid = k; break
+    elif target.isdigit():
+        uid = target
     if not uid or uid not in DATA["users"]:
-        await msg.answer(f"{pe('❌')} <b>Kullanıcı bulunamadı!</b>", reply_markup=admin_panel_kb())
+        await msg.answer(f"{pe('❌')} Bulunamadı!", reply_markup=admin_panel_kb())
         return
     DATA["users"][uid]["banned"] = False
     save_data()
     try:
-        await bot.send_message(
-            int(uid),
-            f"{pe('✅')} <b>Banın Kaldırıldı!</b>\n\n"
-            f"{pe('🎉')} <i>Tekrar aramıza hoş geldin!</i>"
-        )
+        await bot.send_message(int(uid), f"{pe('✅')} <b>Ban kaldırıldı!</b>")
     except Exception:
         pass
-    u = DATA["users"][uid]
     await msg.answer(
-        f"{pe('✅')} <b>Ban Kaldırıldı!</b>\n\n"
-        f"{pe('👤')} <b>{u['name']}</b>\n"
-        f"{pe('🆔')} <code>{u['id']}</code>",
+        f"{pe('✅')} Açıldı: <code>{uid}</code>",
         reply_markup=admin_panel_kb()
     )
 
 # ============================================================
-# ZORUNLU KANAL EKLE
+# KANAL
 # ============================================================
 @router.callback_query(F.data == "adm_add_channel")
 async def adm_add_channel(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.add_channel)
     await call.message.edit_text(
-        f"{pe('📢')} <b>Zorunlu Kanal/Grup Ekle</b>\n\n"
-        f"{pe('📝')} <i>Şu formatta gönder:</i>\n"
-        f"<code>link|isim|id|tür</code>\n\n"
-        f"{pe('🔹')} <b>Tür:</b> <code>kanal</code> veya <code>grup</code>\n\n"
-        f"{pe('💡')} <b>Örnek:</b>\n"
-        f"<code>https://t.me/kanaladi|Kanal Adı|-1001234567890|kanal</code>",
+        f"{pe('📢')} <b>Kanal Ekle</b>\n\n"
+        f"{pe('📝')} <code>link|isim|id|tür</code>\n\n"
+        f"{pe('💡')} <code>https://t.me/k|K|-100123|kanal</code>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("İptal", "admin_panel", style="danger", icon="❌")
         ]])
@@ -1520,52 +1899,39 @@ async def adm_add_channel(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.add_channel)
 async def msg_add_channel(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     try:
         parts = [p.strip() for p in msg.text.split("|")]
-        if len(parts) != 4:
-            raise ValueError
         link, name, chat_id, ctype = parts
         ctype = ctype.lower()
-        if ctype not in ("kanal", "grup"):
-            ctype = "kanal"
+        if ctype not in ("kanal", "grup"): ctype = "kanal"
         int(chat_id)
     except Exception:
-        await msg.answer(
-            f"{pe('❌')} <b>Hatalı format!</b>\n\n"
-            f"{pe('📝')} Şu formatta gönder:\n"
-            f"<code>link|isim|id|tür</code>"
-        )
+        await msg.answer(f"{pe('❌')} Format: <code>link|isim|id|tür</code>")
         return
     await state.clear()
-    DATA["channels"].append({
-        "link": link, "name": name,
-        "chat_id": chat_id, "type": ctype
-    })
+    DATA["channels"].append({"link": link, "name": name, "chat_id": chat_id, "type": ctype})
     save_data()
     await msg.answer(
-        f"{pe('✅')} <b>Kanal Eklendi!</b>\n\n"
-        f"{pe('📢')} <b>Ad:</b> {name}\n"
-        f"{pe('🔗')} <b>Link:</b> {link}\n"
-        f"{pe('🆔')} <b>ID:</b> <code>{chat_id}</code>",
+        f"{pe('✅')} <b>Kanal eklendi!</b>\n\n"
+        f"{pe('📢')} {name}\n"
+        f"{pe('🔗')} {link}\n"
+        f"{pe('🆔')} <code>{chat_id}</code>",
         reply_markup=admin_panel_kb()
     )
 
-# ============================================================
-# KANALLARI GÖR
-# ============================================================
 @router.callback_query(F.data == "adm_view_channels")
 async def adm_view_channels(call: CallbackQuery):
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     if not DATA["channels"]:
-        await call.answer("Hiç kanal ekli değil!", show_alert=True)
+        await call.answer("Kanal yok!", show_alert=True)
         return
-    lines = [f"{pe('📢')} <b>Zorunlu Kanallar ({len(DATA['channels'])})</b>\n"]
+    lines = [f"{pe('📢')} <b>Kanallar ({len(DATA['channels'])})</b>\n"]
     for ch in DATA["channels"]:
         lines.append(
-            f"{pe('🔹')} <b>{ch['name']}</b> ({ch['type']})\n"
+            f"\n{pe('🔹')} <b>{ch['name']}</b> ({ch['type']})\n"
             f"   {pe('🔗')} {ch['link']}\n"
             f"   {pe('🆔')} <code>{ch['chat_id']}</code>"
         )
@@ -1577,7 +1943,7 @@ async def adm_view_channels(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("delch_"))
 async def cb_del_channel(call: CallbackQuery):
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     try:
         idx = int(call.data.split("_")[1])
@@ -1596,14 +1962,12 @@ async def cb_del_channel(call: CallbackQuery):
 @router.callback_query(F.data == "adm_add_points")
 async def adm_add_points(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.add_points)
     await call.message.edit_text(
         f"{pe('➕')} <b>Puan Ver</b>\n\n"
-        f"{pe('📝')} <i>Şu formatta gönder:</i>\n"
-        f"<code>kullanıcı_id veya @kullanıcıadı|miktar</code>\n\n"
-        f"{pe('💡')} Örnek: <code>123456789|100</code>",
+        f"{pe('📝')} <code>id|miktar</code>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("İptal", "admin_panel", style="danger", icon="❌")
         ]])
@@ -1611,62 +1975,46 @@ async def adm_add_points(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.add_points)
 async def msg_add_points(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     try:
         parts = [p.strip() for p in msg.text.split("|")]
-        if len(parts) != 2:
-            raise ValueError
-        target, amount = parts[0], int(parts[1])
+        target, amt = parts[0], int(parts[1])
     except Exception:
-        await msg.answer(f"{pe('❌')} Hatalı format!")
+        await msg.answer(f"{pe('❌')} Format!")
         return
     await state.clear()
     uid = None
     if target.startswith("@"):
-        uname = target[1:].lower()
         for k, u in DATA["users"].items():
-            if u.get("username", "").lower() == uname:
-                uid = k
-                break
+            if u.get("username", "").lower() == target[1:].lower():
+                uid = k; break
     elif target.isdigit():
         uid = target
     if not uid or uid not in DATA["users"]:
-        await msg.answer(f"{pe('❌')} Kullanıcı bulunamadı!", reply_markup=admin_panel_kb())
+        await msg.answer(f"{pe('❌')} Bulunamadı!", reply_markup=admin_panel_kb())
         return
-    DATA["users"][uid]["points"] += amount
+    DATA["users"][uid]["points"] += amt
+    add_history(uid, "admin_ekle", amt, "admin verdi")
     save_data()
-    u = DATA["users"][uid]
     try:
-        await bot.send_message(
-            int(uid),
-            f"{pe('🎉')} <b>Puan Eklendi!</b>\n\n"
-            f"{pe('💎')} <b>+{amount} puan</b> hesabına eklendi.\n"
-            f"{pe('💰')} <b>Yeni Bakiye:</b> {u['points']}"
-        )
+        await bot.send_message(int(uid), f"{pe('🎉')} +{amt} puan eklendi!")
     except Exception:
         pass
     await msg.answer(
-        f"{pe('✅')} <b>Puan eklendi!</b>\n\n"
-        f"{pe('👤')} {u['name']}\n"
-        f"{pe('💎')} Yeni: {u['points']}",
+        f"{pe('✅')} Eklendi: {amt}\n{pe('💰')} Yeni: {DATA['users'][uid]['points']}",
         reply_markup=admin_panel_kb()
     )
 
-# ============================================================
-# PUAN EKSİLT
-# ============================================================
 @router.callback_query(F.data == "adm_remove_points")
 async def adm_remove_points(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.remove_points)
     await call.message.edit_text(
         f"{pe('➖')} <b>Puan Eksilt</b>\n\n"
-        f"{pe('📝')} <i>Şu formatta gönder:</i>\n"
-        f"<code>kullanıcı_id veya @kullanıcıadı|miktar</code>\n\n"
-        f"{pe('💡')} Örnek: <code>123456789|50</code>",
+        f"{pe('📝')} <code>id|miktar</code>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("İptal", "admin_panel", style="danger", icon="❌")
         ]])
@@ -1674,64 +2022,52 @@ async def adm_remove_points(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.remove_points)
 async def msg_remove_points(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     try:
         parts = [p.strip() for p in msg.text.split("|")]
-        if len(parts) != 2:
-            raise ValueError
-        target, amount = parts[0], int(parts[1])
+        target, amt = parts[0], int(parts[1])
     except Exception:
-        await msg.answer(f"{pe('❌')} Hatalı format!")
+        await msg.answer(f"{pe('❌')} Format!")
         return
     await state.clear()
     uid = None
     if target.startswith("@"):
-        uname = target[1:].lower()
         for k, u in DATA["users"].items():
-            if u.get("username", "").lower() == uname:
-                uid = k
-                break
+            if u.get("username", "").lower() == target[1:].lower():
+                uid = k; break
     elif target.isdigit():
         uid = target
     if not uid or uid not in DATA["users"]:
-        await msg.answer(f"{pe('❌')} Kullanıcı bulunamadı!", reply_markup=admin_panel_kb())
+        await msg.answer(f"{pe('❌')} Bulunamadı!", reply_markup=admin_panel_kb())
         return
-    if DATA["users"][uid]["points"] < amount:
+    if DATA["users"][uid]["points"] < amt:
         DATA["users"][uid]["points"] = 0
     else:
-        DATA["users"][uid]["points"] -= amount
+        DATA["users"][uid]["points"] -= amt
+    add_history(uid, "admin_eksilt", -amt, "admin eksiltti")
     save_data()
-    u = DATA["users"][uid]
     try:
-        await bot.send_message(
-            int(uid),
-            f"{pe('➖')} <b>Puan Eksiltildi!</b>\n\n"
-            f"{pe('💎')} <b>-{amount} puan</b> hesabından düşüldü.\n"
-            f"{pe('💰')} <b>Yeni Bakiye:</b> {u['points']}"
-        )
+        await bot.send_message(int(uid), f"{pe('➖')} -{amt} puan eksiltildi!")
     except Exception:
         pass
     await msg.answer(
-        f"{pe('✅')} <b>Puan eksiltildi!</b>\n\n"
-        f"{pe('👤')} {u['name']}\n"
-        f"{pe('💎')} Yeni: {u['points']}",
+        f"{pe('✅')} Eksiltildi: {amt}\n{pe('💰')} Yeni: {DATA['users'][uid]['points']}",
         reply_markup=admin_panel_kb()
     )
 
 # ============================================================
-# PROMO KOD OLUŞTUR
+# PROMO OLUŞTUR
 # ============================================================
 @router.callback_query(F.data == "adm_create_promo")
 async def adm_create_promo(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    if not is_owner(call.from_user.id):
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.create_promo_name)
     await call.message.edit_text(
-        f"{pe('🎟')} <b>Promo Kod Oluştur - Adım 1/2</b>\n\n"
-        f"{pe('📝')} <i>Lütfen promo kodun adını yaz:</i>\n\n"
-        f"{pe('💡')} <b>Örnek:</b> <code>YENIYIL2024</code>",
+        f"{pe('🎟')} <b>Promo 1/2</b>\n\n"
+        f"{pe('📝')} <i>Kod adı:</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("İptal", "admin_panel", style="danger", icon="❌")
         ]])
@@ -1739,32 +2075,21 @@ async def adm_create_promo(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.create_promo_name)
 async def msg_promo_name(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     code = (msg.text or "").strip().upper()
     if not code or len(code) < 3:
-        await msg.answer(
-            f"{pe('❌')} Kod en az 3 karakter olmalı!",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                rbtn("İptal", "admin_panel", style="danger", icon="❌")
-            ]])
-        )
+        await msg.answer(f"{pe('❌')} En az 3 karakter!")
         return
     if code in DATA["promo_codes"]:
-        await msg.answer(
-            f"{pe('❌')} Bu kod zaten mevcut!",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                rbtn("İptal", "admin_panel", style="danger", icon="❌")
-            ]])
-        )
+        await msg.answer(f"{pe('❌')} Zaten var!")
         return
     await state.update_data(promo_name=code)
     await state.set_state(AdminStates.create_promo_amount)
     await msg.answer(
-        f"{pe('🎟')} <b>Promo Kod Oluştur - Adım 2/2</b>\n\n"
-        f"{pe('✅')} <b>Kod:</b> <code>{code}</code>\n\n"
-        f"{pe('💎')} <i>Kaç puan vereceğini yaz:</i>\n\n"
-        f"{pe('💡')} <b>Örnek:</b> <code>100</code>",
+        f"{pe('🎟')} <b>Promo 2/2</b>\n\n"
+        f"{pe('✅')} Kod: <code>{code}</code>\n"
+        f"{pe('💎')} <i>Kaç puan?</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             rbtn("İptal", "admin_panel", style="danger", icon="❌")
         ]])
@@ -1772,78 +2097,74 @@ async def msg_promo_name(msg: Message, state: FSMContext):
 
 @router.message(AdminStates.create_promo_amount)
 async def msg_promo_amount(msg: Message, state: FSMContext):
-    if not is_owner(msg.from_user.id):
+    if not is_admin(msg.from_user.id):
         return
     try:
-        amount = int((msg.text or "").strip())
-        if amount <= 0:
-            raise ValueError
+        amt = int((msg.text or "").strip())
+        if amt <= 0: raise ValueError
     except Exception:
-        await msg.answer(
-            f"{pe('❌')} Geçerli bir puan miktarı yaz!",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                rbtn("İptal", "admin_panel", style="danger", icon="❌")
-            ]])
-        )
+        await msg.answer(f"{pe('❌')} Geçerli sayı!")
         return
     data = await state.get_data()
     code = data.get("promo_name")
-    if not code:
-        await state.clear()
-        await msg.answer(f"{pe('❌')} Hata oluştu.", reply_markup=admin_panel_kb())
-        return
     await state.clear()
+    if not code:
+        await msg.answer(f"{pe('❌')} Hata", reply_markup=admin_panel_kb())
+        return
     DATA["promo_codes"][code] = {
-        "amount": amount, "used": False,
+        "amount": amt, "used": False,
         "created_at": datetime.now().isoformat(),
         "created_by": msg.from_user.id,
     }
     save_data()
     await msg.answer(
-        f"{pe('✅')} <b>Promo Kod Oluşturuldu!</b>\n\n"
-        f"{pe('🎟')} <b>Kod:</b> <code>{code}</code>\n"
-        f"{pe('💎')} <b>Puan:</b> {amount}\n"
-        f"{pe('📅')} <b>Oluşturulma:</b> {fmt_time(datetime.now().isoformat())}",
+        f"{pe('✅')} <b>Promo oluşturuldu!</b>\n\n"
+        f"{pe('🎟')} {code}\n"
+        f"{pe('💎')} {amt} puan",
         reply_markup=admin_panel_kb()
     )
 
 # ============================================================
-# ANTI FLOOD GUARD (ve bakım kontrolü)
+# OTOMATİK CEVAP KONTROLÜ (fallback)
 # ============================================================
 @router.message(F.text | F.photo | F.video | F.document | F.sticker)
-async def anti_flood_guard(msg: Message):
+async def fallback_handler(msg: Message):
     uid = msg.from_user.id
 
-    # Bakım modu — admin değilse bakım mesajı gönder ve dur
-    if is_maintenance() and not is_owner(uid):
-        # /start yakalandıysa zaten yukarıda; ama başka mesajlar buraya düşer
+    if is_maintenance() and not is_admin(uid):
         ensure_user(msg)
         await send_maintenance(msg)
         return
 
-    if is_owner(uid):
+    if is_banned(uid):
+        await msg.answer(f"{pe('🚫')} <b>Banlısın.</b>")
+        return
+
+    if is_admin(uid):
         return
 
     u = DATA["users"].get(str(uid))
     if not u:
+        ensure_user(msg)
         return
-    if u.get("banned"):
-        await msg.answer(f"{pe('🚫')} <b>Banlısın, mesaj gönderemezsin.</b>")
-        return
-    if not u.get("anti_flood", True):
-        return
+
     if check_flood(uid):
-        await msg.answer(
-            f"{pe('⛔')} <b>Çok hızlısın!</b>\n"
-            f"{pe('⏳')} <i>Lütfen yavaşla.</i>"
-        )
+        await msg.answer(f"{pe('⛔')} <b>Yavaşla!</b>")
+        return
+
+    # Oto cevap
+    text = (msg.text or "").lower()
+    for word, answer in DATA.get("auto_replies", {}).items():
+        if word in text:
+            await msg.answer(answer)
+            return
 
 # ============================================================
 # HELP
 # ============================================================
 @router.message(Command("help"))
 async def cmd_help(msg: Message):
-    if is_maintenance() and not is_owner(msg.from_user.id):
+    if is_maintenance() and not is_admin(msg.from_user.id):
         await send_maintenance(msg)
         return
     await msg.answer(
@@ -1853,15 +2174,15 @@ async def cmd_help(msg: Message):
     )
 
 # ============================================================
-# ÇALIŞTIR — DÜZELTME: asyncio.run(main())
+# ÇALIŞTIR
 # ============================================================
 async def main():
-    print("🚀 Bot başlatılıyor...")
+    print("🚀 Başlatılıyor...")
     try:
         await bot.delete_webhook(drop_pending_updates=True)
-        print("🧹 Webhook temizlendi, polling moduna geçildi.")
+        print("🧹 Webhook temizlendi.")
     except Exception as e:
-        print(f"⚠️ Webhook silinirken hata (önemsiz): {e}")
+        print(f"⚠️ {e}")
     try:
         await bot.set_my_commands([
             BotCommand(command="start", description="Ana menü"),
@@ -1869,9 +2190,8 @@ async def main():
         ])
     except Exception:
         pass
-    print(f"✅ Bot hazır. Owner: {OWNER_ID}")
-    print(f"📁 Veri dosyası: {DATA_FILE}")
+    print(f"✅ Hazır. Owner: {OWNER_ID}")
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 if __name__ == "__main__":
-    asyncio.run(main())   # <-- DÜZELTİLDİ
+    asyncio.run(main())
