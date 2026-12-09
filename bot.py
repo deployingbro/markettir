@@ -23,7 +23,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 # ============================================================
 # AYARLAR
 # ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8786842630:AAHxHB3UcwyhED9v8nCdtuXtyGORS7Nchkw")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8964768129:AAEn7UQ0wjZNNB-Ja6zbC1O1ppaWhZ8g030")
 OWNER_ID = int(os.getenv("OWNER_ID", "8913966694"))
 DATA_FILE = os.getenv("DATA_FILE", "market_data.json")
 BACKUP_DIR = os.getenv("BACKUP_DIR", "backups")
