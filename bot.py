@@ -4,9 +4,9 @@ import os
 import shutil
 import time
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Any, Callable, Awaitable
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.filters import CommandStart, Command
@@ -15,7 +15,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BotCommand, BufferedInputFile
+    BotCommand, BufferedInputFile, TelegramObject, User
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -248,9 +248,10 @@ def default_data() -> dict:
         "promo_codes": {},
         "maintenance": False,
         "logs": [],
-        "auto_replies": {},  # {"kelime": "cevap"}
-        "coupons": {},       # {"KOD": {"percent": 10, "used": false}}
-        "categories": [],    # ["Steam", "Mobil"]
+        "auto_replies": {},
+        "coupons": {},
+        "categories": [],
+        "seen_users": [],  # botla etkileşime girmiş herkes (kalıcı)
     }
 
 def load_data() -> dict:
@@ -295,10 +296,18 @@ def add_log(action: str, user_id: int = None, detail: str = ""):
         "user_id": user_id,
         "detail": detail,
     })
-    DATA["logs"] = DATA["logs"][-500:]  # son 500 log
+    DATA["logs"] = DATA["logs"][-500:]
     save_data()
 
 DATA = load_data()
+
+# Kalıcı etkileşim seti
+SEEN_USERS: set = set()
+for _uid in DATA.get("seen_users", []):
+    try:
+        SEEN_USERS.add(int(_uid))
+    except Exception:
+        pass
 
 # ============================================================
 # BOT
@@ -307,6 +316,61 @@ bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTM
 dp = Dispatcher(storage=MemoryStorage())
 router = Router()
 dp.include_router(router)
+
+# ============================================================
+# ETKİLEŞİM TAKİBİ (MIDDLEWARE)
+# ============================================================
+class InteractionTracker(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        user: User = data.get("event_from_user")
+        if user and not user.is_bot:
+            SEEN_USERS.add(user.id)
+            uid_s = str(user.id)
+            is_new = uid_s not in DATA["users"]
+            if is_new:
+                DATA["users"][uid_s] = {
+                    "id": user.id,
+                    "name": user.full_name,
+                    "username": user.username or "",
+                    "points": 0,
+                    "refs": 0,
+                    "joined": datetime.now().isoformat(),
+                    "banned": False,
+                    "anti_flood": True,
+                    "favorites": [],
+                    "history": [],
+                    "badges": [],
+                }
+                # seen_users listesini kalıcı yap
+                if user.id not in DATA.get("seen_users", []):
+                    DATA.setdefault("seen_users", []).append(user.id)
+                save_data()
+                add_log("yeni_kullanıcı", user.id, user.full_name)
+                try:
+                    await bot.send_message(
+                        OWNER_ID,
+                        f"{pe('🆕')} <b>Yeni kullanıcı botla etkileşime girdi!</b>\n\n"
+                        f"{pe('👤')} {user.full_name}\n"
+                        f"{pe('🆔')} <code>{user.id}</code>\n"
+                        f"{pe('🔗')} @{user.username or 'yok'}"
+                    )
+                except Exception:
+                    pass
+            else:
+                DATA["users"][uid_s]["name"] = user.full_name
+                DATA["users"][uid_s]["username"] = user.username or ""
+                if user.id not in DATA.get("seen_users", []):
+                    DATA.setdefault("seen_users", []).append(user.id)
+                save_data()
+        return await handler(event, data)
+
+dp.message.middleware(InteractionTracker())
+dp.callback_query.middleware(InteractionTracker())
 
 # ============================================================
 # FSM
@@ -413,7 +477,6 @@ def pick_greeting() -> str:
     return "İyi geceler"
 
 def user_badges(u: dict) -> List[str]:
-    """Rozet hesaplama."""
     badges = []
     pts = u.get("points", 0)
     refs = u.get("refs", 0)
@@ -1268,7 +1331,7 @@ async def cb_toggle_maint(call: CallbackQuery):
     await cb_admin(call)
 
 # ============================================================
-# DUYURU
+# DUYURU (GELİŞMİŞ)
 # ============================================================
 @router.callback_query(F.data == "adm_broadcast")
 async def adm_broadcast(call: CallbackQuery, state: FSMContext):
@@ -1276,10 +1339,16 @@ async def adm_broadcast(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.broadcast)
+
+    # Hedef kitlesi
+    target_count = len(set(list(DATA["users"].keys()) + [str(x) for x in SEEN_USERS]))
+
     b = InlineKeyboardBuilder()
     b.row(rbtn("İptal", "admin_panel", style="danger", icon="❌"))
     await call.message.edit_text(
         f"{pe('📢')} <b>Duyuru</b>\n\n"
+        f"{pe('👥')} <b>Hedef kitle:</b> {target_count} kişi\n"
+        f"<i>(kayıtlı + etkileşime girmiş herkes)</i>\n\n"
         f"{pe('📝')} <i>Mesajı yaz (HTML destekli):</i>",
         reply_markup=b.as_markup()
     )
@@ -1294,7 +1363,26 @@ async def msg_broadcast(msg: Message, state: FSMContext):
         return
     await state.clear()
 
-    user_ids = [int(k) for k in DATA["users"].keys()]
+    # Kayıtlı kullanıcılar + görülen kullanıcılar
+    user_ids_set = set()
+    for k in DATA["users"].keys():
+        try:
+            user_ids_set.add(int(k))
+        except Exception:
+            pass
+    user_ids_set.update(SEEN_USERS)
+
+    # Botu ve admini çıkar
+    try:
+        me = await bot.get_me()
+        user_ids_set.discard(me.id)
+    except Exception:
+        pass
+    user_ids_set.discard(OWNER_ID)
+    for a in EXTRA_ADMINS:
+        user_ids_set.discard(a)
+
+    user_ids = list(user_ids_set)
     total = len(user_ids)
     success = failed = 0
 
@@ -1309,6 +1397,8 @@ async def msg_broadcast(msg: Message, state: FSMContext):
                 disable_web_page_preview=True
             )
             success += 1
+        except (TelegramForbiddenError, TelegramBadRequest):
+            failed += 1
         except Exception:
             failed += 1
         if i % 25 == 0 or i == total:
@@ -1323,11 +1413,24 @@ async def msg_broadcast(msg: Message, state: FSMContext):
                 pass
         await asyncio.sleep(0.05)
 
+    # Duyuru sonrası eksik kayıtları tamamla
+    for uid in list(SEEN_USERS):
+        if str(uid) not in DATA["users"]:
+            DATA["users"][str(uid)] = {
+                "id": uid, "name": f"User {uid}", "username": "",
+                "points": 0, "refs": 0,
+                "joined": datetime.now().isoformat(),
+                "banned": False, "anti_flood": True,
+                "favorites": [], "history": [], "badges": [],
+            }
+    save_data()
+
     await status_msg.edit_text(
         f"{pe('✅')} <b>Tamamlandı!</b>\n\n"
         f"{pe('👥')} {total}\n"
         f"{pe('✅')} {success}\n"
-        f"{pe('❌')} {failed}",
+        f"{pe('❌')} {failed}\n"
+        f"{pe('💾')} Toplam kayıtlı: {len(DATA['users'])}",
         reply_markup=admin_panel_kb()
     )
 
@@ -1590,11 +1693,13 @@ async def adm_stats(call: CallbackQuery):
     pr = len(DATA["pending_refs"])
     tc = len(DATA.get("coupons", {}))
     maint = "🔴 Evet" if is_maintenance() else "🟢 Hayır"
+    seen = len(SEEN_USERS)
 
     text = (
         f"{pe('📊')} <b>İstatistikler</b>\n\n"
         f"{pe('🔧')} <b>Bakım:</b> {maint}\n\n"
         f"{pe('👥')} <b>Kullanıcı:</b> {tu} (Banlı: {bu})\n"
+        f"{pe('👀')} <b>Etkileşim:</b> {seen} kişi\n"
         f"{pe('💎')} <b>Toplam Puan:</b> {pts}\n"
         f"{pe('📦')} <b>Ürün:</b> {tp}\n"
         f"{pe('⏳')} <b>Bekleyen Davet:</b> {pr}\n\n"
@@ -2152,7 +2257,6 @@ async def fallback_handler(msg: Message):
         await msg.answer(f"{pe('⛔')} <b>Yavaşla!</b>")
         return
 
-    # Oto cevap
     text = (msg.text or "").lower()
     for word, answer in DATA.get("auto_replies", {}).items():
         if word in text:
@@ -2191,6 +2295,7 @@ async def main():
     except Exception:
         pass
     print(f"✅ Hazır. Owner: {OWNER_ID}")
+    print(f"👀 Kalıcı etkileşim: {len(SEEN_USERS)} kişi")
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 if __name__ == "__main__":
