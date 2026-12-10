@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import shutil
 import time
 from datetime import datetime
 from typing import Dict, List, Any, Callable, Awaitable
@@ -26,7 +25,9 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8964768129:AAEn7UQ0wjZNNB-Ja6zbC1O1ppaWhZ8g030")
 OWNER_ID = int(os.getenv("OWNER_ID", "8913966694"))
 DATA_FILE = os.getenv("DATA_FILE", "market_data.json")
-BACKUP_DIR = os.getenv("BACKUP_DIR", "backups")
+
+# ESKİ DB DOSYASININ ADI (Railway'e yüklediğin dosya ile aynı olmalı)
+OLD_DB_FILE = os.getenv("OLD_DB_FILE", "karanlikmarket.db")
 
 EXTRA_ADMINS = [int(x) for x in os.getenv("EXTRA_ADMINS", "").split(",") if x.strip().isdigit()]
 
@@ -251,7 +252,7 @@ def default_data() -> dict:
         "auto_replies": {},
         "coupons": {},
         "categories": [],
-        "seen_users": [],  # botla etkileşime girmiş herkes (kalıcı)
+        "seen_users": [],
     }
 
 def load_data() -> dict:
@@ -280,15 +281,6 @@ def save_data():
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(DATA, f, ensure_ascii=False, indent=2)
 
-def backup_data() -> str:
-    try:
-        os.makedirs(BACKUP_DIR, exist_ok=True)
-        fname = f"{BACKUP_DIR}/backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        shutil.copy(DATA_FILE, fname)
-        return fname
-    except Exception:
-        return ""
-
 def add_log(action: str, user_id: int = None, detail: str = ""):
     DATA["logs"].append({
         "date": datetime.now().isoformat(),
@@ -308,6 +300,71 @@ for _uid in DATA.get("seen_users", []):
         SEEN_USERS.add(int(_uid))
     except Exception:
         pass
+
+# ============================================================
+# ESKİ .DB DOSYASINI OTOMATİK İÇE AKTAR (STARTUP)
+# ============================================================
+def auto_import_old_db():
+    """Bot başlarken eski .db dosyasını otomatik olarak okur ve kullanıcıları içe aktarır."""
+    if not os.path.exists(OLD_DB_FILE):
+        print(f"⚠️ Eski DB dosyası ({OLD_DB_FILE}) bulunamadı. İçe aktarma atlandı.")
+        return
+    
+    print(f"🔄 Eski DB ({OLD_DB_FILE}) okunuyor, içe aktarılıyor...")
+    try:
+        with open(OLD_DB_FILE, "r", encoding="utf-8") as f:
+            old_data = json.loads(f.read().strip())
+            
+        if "users" not in old_data:
+            print("❌ Eski DB'de 'users' anahtarı yok.")
+            return
+            
+        imported = 0
+        updated = 0
+        
+        for uid_str, u_data in old_data["users"].items():
+            try:
+                uid_int = int(uid_str)
+            except ValueError:
+                continue
+                
+            uid_s = str(uid_int)
+            SEEN_USERS.add(uid_int)  # Duyuru listesine ekle
+            
+            new_user = {
+                "id": uid_int,
+                "name": u_data.get("name", "") or f"User {uid_int}",
+                "username": u_data.get("username", ""),
+                "points": u_data.get("balance", 0),
+                "refs": u_data.get("refs", 0),
+                "joined": u_data.get("reg_date", datetime.now().isoformat()),
+                "banned": u_data.get("is_banned", False),
+                "anti_flood": True,
+                "favorites": [],
+                "history": [],
+                "badges": [],
+            }
+            
+            if uid_s in DATA["users"]:
+                updated += 1
+            else:
+                DATA["users"][uid_s] = new_user
+                imported += 1
+                
+            # Kalıcı seen_users listesine de ekle
+            if uid_int not in DATA.setdefault("seen_users", []):
+                DATA["seen_users"].append(uid_int)
+                
+        save_data()
+        print(f"✅ Eski DB İçe Aktarıldı: {imported} yeni kişi, {updated} zaten var olan.")
+        print(f"👀 Toplam etkileşim listesi: {len(SEEN_USERS)} kişi.")
+        
+        # Dosyayı yedekle ki bir daha okumasın (opsiyonel)
+        os.rename(OLD_DB_FILE, OLD_DB_FILE + ".imported")
+        print(f"📦 Dosya '{OLD_DB_FILE}.imported' olarak yeniden adlandırıldı (tekrar okunmasın diye).")
+        
+    except Exception as e:
+        print(f"❌ İçe aktarma hatası: {e}")
 
 # ============================================================
 # BOT
@@ -346,7 +403,6 @@ class InteractionTracker(BaseMiddleware):
                     "history": [],
                     "badges": [],
                 }
-                # seen_users listesini kalıcı yap
                 if user.id not in DATA.get("seen_users", []):
                     DATA.setdefault("seen_users", []).append(user.id)
                 save_data()
@@ -386,23 +442,18 @@ class AdminStates(StatesGroup):
     create_promo_amount = State()
     update_stock = State()
     broadcast = State()
-    broadcast_confirm = State()
     add_category = State()
     add_auto_reply_word = State()
     add_auto_reply_answer = State()
     create_coupon_code = State()
     create_coupon_percent = State()
     find_user = State()
-    gift_points_user = State()
-    gift_points_amount = State()
-    edit_product = State()
 
 class UserStates(StatesGroup):
     support = State()
     promo_code = State()
     coupon_code = State()
     search_product = State()
-    feedback = State()
 
 # ============================================================
 # YARDIMCILAR
@@ -441,9 +492,6 @@ def ensure_user(msg: Message):
         DATA["users"][uid]["name"] = msg.from_user.full_name
         DATA["users"][uid]["username"] = msg.from_user.username or ""
         save_data()
-
-def user_history(uid: str) -> list:
-    return DATA["users"].get(uid, {}).get("history", [])
 
 def add_history(uid: str, action: str, amount: int, detail: str = ""):
     if uid not in DATA["users"]:
@@ -713,7 +761,7 @@ async def cb_history(call: CallbackQuery):
         await call.answer("Bot bakımda.", show_alert=True)
         return
     uid = str(call.from_user.id)
-    hist = user_history(uid)
+    hist = DATA["users"].get(uid, {}).get("history", [])
     if not hist:
         await call.message.edit_text(
             f"{pe('📈')} <b>Henüz puan geçmişin yok.</b>",
@@ -1331,7 +1379,7 @@ async def cb_toggle_maint(call: CallbackQuery):
     await cb_admin(call)
 
 # ============================================================
-# DUYURU (GELİŞMİŞ)
+# DUYURU (OTOMATİK YÜKLENENLERLE BİRLİKTE)
 # ============================================================
 @router.callback_query(F.data == "adm_broadcast")
 async def adm_broadcast(call: CallbackQuery, state: FSMContext):
@@ -1340,7 +1388,6 @@ async def adm_broadcast(call: CallbackQuery, state: FSMContext):
         return
     await state.set_state(AdminStates.broadcast)
 
-    # Hedef kitlesi
     target_count = len(set(list(DATA["users"].keys()) + [str(x) for x in SEEN_USERS]))
 
     b = InlineKeyboardBuilder()
@@ -1348,7 +1395,7 @@ async def adm_broadcast(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(
         f"{pe('📢')} <b>Duyuru</b>\n\n"
         f"{pe('👥')} <b>Hedef kitle:</b> {target_count} kişi\n"
-        f"<i>(kayıtlı + etkileşime girmiş herkes)</i>\n\n"
+        f"<i>(kayıtlı + otomatik içe aktarılan + etkileşime girmiş)</i>\n\n"
         f"{pe('📝')} <i>Mesajı yaz (HTML destekli):</i>",
         reply_markup=b.as_markup()
     )
@@ -1363,7 +1410,6 @@ async def msg_broadcast(msg: Message, state: FSMContext):
         return
     await state.clear()
 
-    # Kayıtlı kullanıcılar + görülen kullanıcılar
     user_ids_set = set()
     for k in DATA["users"].keys():
         try:
@@ -1372,7 +1418,6 @@ async def msg_broadcast(msg: Message, state: FSMContext):
             pass
     user_ids_set.update(SEEN_USERS)
 
-    # Botu ve admini çıkar
     try:
         me = await bot.get_me()
         user_ids_set.discard(me.id)
@@ -1412,18 +1457,6 @@ async def msg_broadcast(msg: Message, state: FSMContext):
             except Exception:
                 pass
         await asyncio.sleep(0.05)
-
-    # Duyuru sonrası eksik kayıtları tamamla
-    for uid in list(SEEN_USERS):
-        if str(uid) not in DATA["users"]:
-            DATA["users"][str(uid)] = {
-                "id": uid, "name": f"User {uid}", "username": "",
-                "points": 0, "refs": 0,
-                "joined": datetime.now().isoformat(),
-                "banned": False, "anti_flood": True,
-                "favorites": [], "history": [], "badges": [],
-            }
-    save_data()
 
     await status_msg.edit_text(
         f"{pe('✅')} <b>Tamamlandı!</b>\n\n"
@@ -2282,6 +2315,10 @@ async def cmd_help(msg: Message):
 # ============================================================
 async def main():
     print("🚀 Başlatılıyor...")
+    
+    # 1. ÖNCE ESKİ DB'Yİ OTOMATİK İÇE AKTAR
+    auto_import_old_db()
+    
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         print("🧹 Webhook temizlendi.")
@@ -2295,7 +2332,7 @@ async def main():
     except Exception:
         pass
     print(f"✅ Hazır. Owner: {OWNER_ID}")
-    print(f"👀 Kalıcı etkileşim: {len(SEEN_USERS)} kişi")
+    print(f"👀 Toplam etkileşim/kayıtlı: {len(SEEN_USERS)} kişi")
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 if __name__ == "__main__":
